@@ -1,0 +1,183 @@
+# Harness Container
+
+A container image with several AI coding agents ready to run against your local projects:
+
+| Command    | Agent |
+|------------|-------|
+| `claude`   | [Claude Code](https://www.npmjs.com/package/@anthropic-ai/claude-code) |
+| `codex`    | [OpenAI Codex CLI](https://www.npmjs.com/package/@openai/codex) |
+| `opencode` | [opencode](https://www.npmjs.com/package/@opencode/cli) |
+| `pi`       | [pi coding agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) |
+| `harness2` | [Google Research Harness2](https://github.com/google-research/harness2) |
+| `agy`      | Google Antigravity CLI |
+
+The image also includes:
+- **Version control and forges:** `git`, `gh` (GitHub CLI), `glab` (GitLab CLI), `openssh-client`
+- **Search and files:** `ripgrep`, `fd`, `jq`, `tree`, `file`, `less`
+- **Build:** `build-essential` (gcc, g++, make), Node.js with `pnpm`/`yarn` via corepack, Python 3 with `uv`
+- **Process handling:** `tini`
+
+Image: [`docker.io/cyspiegel/harness-container`](https://hub.docker.com/r/cyspiegel/harness-container)
+Source: [github.com/CySpiegel/Harness-Container](https://github.com/CySpiegel/Harness-Container)
+
+## Quick start
+
+Requires [Podman](https://podman.io/) (rootless) and bash.
+
+```bash
+git clone https://github.com/CySpiegel/Harness-Container.git
+cd Harness-Container
+./install-container-aliases.sh
+source ~/.bashrc
+```
+
+The installer adds shell functions to `~/.bashrc`. The first time you run one, Podman downloads the image from Docker Hub.
+
+## Usage
+
+Run an agent in the current directory:
+
+```bash
+cd ~/projects/my-app
+claude
+```
+
+Or pass a directory as the first argument:
+
+```bash
+codex ~/projects/my-app
+```
+
+Any further arguments go to the agent, for example `claude --version`.
+
+### What the agent can access
+
+| Host path | Container path | Access |
+|-----------|----------------|--------|
+| Current dir (or the directory you passed) | `/workspace` | Read-write: the project the agent works on |
+| `~/.harness/<agent>/home` | `/home/node` | Read-write: that agent's own settings and logins |
+| `~/.gitconfig` (if it exists) | `/home/node/.gitconfig` | Read-only: so commits use your name and email |
+
+Nothing else from your home directory is visible. Each agent gets its own home under `~/.harness/`, separate from the `~/.claude`, `~/.codex`, etc. used by agents you run directly on the host, so the agents can't change each other's settings or yours. Logins persist between runs.
+
+Files the agent creates are owned by your user on the host (the container runs with `--userns=keep-id`).
+
+The aliases refuse to run with your home directory or `/` as the workspace.
+
+### API keys
+
+Each agent only receives the keys it uses, if they are set in your shell:
+
+| Agent | Variables passed |
+|-------|------------------|
+| `claude` | `ANTHROPIC_API_KEY` |
+| `codex` | `OPENAI_API_KEY` |
+| `opencode`, `pi` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` |
+| `harness2`, `agy` | `GEMINI_API_KEY`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
+
+### Options
+
+Set these in your shell (or before a single command, e.g. `HARNESS_SSH=1 claude`):
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `HARNESS_SSH=1` | off | Forward your SSH agent so `git` over SSH works. The agent can then use every key loaded in your agent. |
+| `HARNESS_GIT_TOKENS=1` | off | Pass `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `GITLAB_HOST` for `gh` / `glab`. Use tokens scoped to the repos you need. |
+| `HARNESS_ENV` | empty | Extra variable names to pass, space-separated, e.g. `HARNESS_ENV="DEEPSEEK_API_KEY"` |
+| `HARNESS_MEMORY` | `8g` | Memory limit; `0` for none |
+| `HARNESS_CPUS` | none | CPU limit, e.g. `4` |
+| `HARNESS_PIDS` | `4096` | Process limit |
+| `HARNESS_HOST_ACCESS=1` | off | Let the container reach services running on this machine. Other machines on your network are reachable either way. |
+| `HARNESS_IMAGE` | published image | Image to run |
+
+### Moving existing logins into the container
+
+Container agents don't use your host `~/.claude`, `~/.codex`, etc. Either log in again inside the container, or copy your existing config once (a copy, so the container can't modify the original):
+
+```bash
+mkdir -p ~/.harness/claude/home && cp -a ~/.claude ~/.claude.json ~/.harness/claude/home/
+mkdir -p ~/.harness/codex/home  && cp -a ~/.codex ~/.harness/codex/home/
+mkdir -p ~/.harness/agy/home    && cp -a ~/.gemini ~/.harness/agy/home/   # then: agy plugin import gemini
+```
+
+## Using a LiteLLM gateway (local or self-hosted models)
+
+Instead of each vendor's cloud, the agents can use a [LiteLLM](https://docs.litellm.ai/) proxy, which can front local model servers (Ollama, vLLM, llama.cpp, LM Studio) and cloud providers behind one address.
+
+```bash
+export HARNESS_LLM_URL=http://192.168.1.50:4000   # your LiteLLM address
+export HARNESS_LLM_MODEL=qwen3-coder               # a model_name from your LiteLLM config
+export HARNESS_LLM_KEY=sk-...                      # LiteLLM master or virtual key, if required
+claude
+```
+
+Optional: `HARNESS_LLM_SMALL_MODEL` sets a faster model for background tasks (Claude Code uses it for things like titles and summaries).
+
+When `HARNESS_LLM_URL` is set, no vendor API keys are passed to the container, and each agent is configured automatically:
+
+| Agent | Connects to | How it's configured |
+|-------|-------------|---------------------|
+| `claude` | `/v1/messages` (Anthropic format) | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and model variables |
+| `codex` | `/v1/responses` (OpenAI Responses) | `-c` overrides for a `litellm` provider |
+| `opencode` | `/v1/chat/completions` | `OPENCODE_CONFIG_CONTENT` with a `litellm` provider |
+| `pi` | `/v1/chat/completions` | a `litellm` provider added to `~/.pi/agent/models.json` (other providers are kept) |
+| `agy`, `harness2` | not supported | they keep using Google's cloud |
+
+Pick models by their LiteLLM `model_name`; inside opencode and pi they appear as `litellm/<name>`.
+
+Things to know:
+- **Use models with tool calling.** All the agents depend on it. Mark local models with `supports_function_calling: true` in LiteLLM's `model_info`.
+- **Context length.** Agents send large prompts. Give local models at least 32k context, ideally 64k or more (with Ollama, set `OLLAMA_CONTEXT_LENGTH`).
+- **Codex** warns that it has no metadata for non-OpenAI model names. That's expected.
+- **Claude Code** isn't officially supported by Anthropic on non-Claude models, and its `/model` menu only lists the model you set.
+- **pi** stores the gateway key in `~/.harness/pi/home/.pi/agent/models.json`.
+- **Keep LiteLLM updated and pinned.** LiteLLM had two compromised releases in 2026 (1.82.7/1.82.8 in March, 1.107.0 in October) and several serious CVEs. Run a recent version, pin it by digest, and rotate any keys it held if you ever ran an affected release.
+
+If LiteLLM runs on the **same machine** as the containers, set `HARNESS_HOST_ACCESS=1` and use `http://host.containers.internal:4000`. LiteLLM must listen on your network address (not only `127.0.0.1`).
+
+## Security model
+
+The container is meant to let agents work on a project without access to the rest of your machine.
+
+**What it protects:**
+- Rootless Podman, a non-root user inside the container, no `sudo`, all Linux capabilities dropped and `no-new-privileges` set.
+- Only the project directory, the agent's own home under `~/.harness/` and a read-only `~/.gitconfig` are mounted.
+- Each agent gets only its own API keys. SSH keys and GitHub/GitLab tokens are not shared unless you opt in.
+- Memory and process limits stop a runaway agent from overloading the host.
+- Services running on this machine can't be reached from the container unless you set `HARNESS_HOST_ACCESS=1`.
+
+**What it does not protect against:**
+- **Files in the project that run on your host later.** The agent can edit anything in the project, including `.git/hooks`, `.git/config` (`core.hooksPath`, `core.fsmonitor`), `.envrc`, `.vscode/tasks.json`, `Makefile` and package scripts. Any of these can run code when you use the project outside the container. The aliases warn you if `.git/hooks` or `.git/config` changed during a run; review other changes before running them on the host.
+- **Network access.** The agent can reach the internet and other machines on your network, so it can send anything in the project or its API keys anywhere. Blocking this machine's services is best-effort: services listening on a second network interface or a VPN address of this machine may still be reachable.
+- **Whatever you opt into.** With `HARNESS_SSH=1` or `HARNESS_GIT_TOKENS=1` the agent can act as you on every server or repo those credentials reach.
+- **The agents themselves.** The image installs the latest release of each agent on every build. Each image is published with provenance and an SBOM (`docker buildx imagetools inspect cyspiegel/harness-container:latest --format '{{ json .SBOM }}'`).
+
+## Updating
+
+A new image is published every week with the latest version of each agent. To get it:
+
+```bash
+harness-update
+```
+
+To pick up changes to the aliases themselves, pull this repo and run `./install-container-aliases.sh` again. It replaces the previous install instead of adding a duplicate.
+
+## Image tags
+
+| Tag | Contents |
+|-----|----------|
+| `latest` | Newest build: every push to `main`, every release, and the weekly rebuild |
+| `X.Y.Z`, `X.Y`, `X` | Tagged releases (e.g. `1.2.3`, `1.2`, `1`) |
+
+## Building locally
+
+```bash
+./build.sh                              # builds localhost/ai-agents
+export HARNESS_IMAGE=localhost/ai-agents  # make the aliases use it
+```
+
+Unset `HARNESS_IMAGE` to go back to the published image.
+
+## License
+
+Apache License 2.0. See [LICENSE](https://github.com/CySpiegel/Harness-Container/blob/main/LICENSE).
