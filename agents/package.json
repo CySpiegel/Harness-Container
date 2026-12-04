@@ -1,0 +1,17 @@
+{
+  "name": "harness-container-agents",
+  "private": true,
+  "description": "Pinned versions of the Node-based agents installed in the image. Updated by Dependabot.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.337",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@openai/codex": "0.174.0",
+    "@opencode/cli": "2.4.4",
+    "corepack": "0.36.0"
+  },
+  "allowScripts": {
+    "@anthropic-ai/claude-code": true,
+    "@opencode/cli": true,
+    "protobufjs": true
+  }
+}

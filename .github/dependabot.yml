@@ -1,0 +1,30 @@
+# Opens weekly pull requests to update pinned versions. Each PR runs the
+# build and vulnerability scan; review the changes and merge to release.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Base images in the FROM lines of Containerfile
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # Stay on the current Node major; move to the next LTS by hand
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+
+  # Node-based agents (agents/package.json + package-lock.json)
+  - package-ecosystem: npm
+    directory: /agents
+    schedule:
+      interval: weekly
+    groups:
+      agents:
+        patterns: ["*"]

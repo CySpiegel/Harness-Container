@@ -87,8 +87,22 @@ Set these in your shell (or before a single command, e.g. `HARNESS_SSH=1 claude`
 | `HARNESS_MEMORY` | `8g` | Memory limit; `0` for none |
 | `HARNESS_CPUS` | none | CPU limit, e.g. `4` |
 | `HARNESS_PIDS` | `4096` | Process limit |
+| `HARNESS_MASK` | common secret files | Name patterns of files and folders to hide from the agent (see below); `none` hides nothing |
+| `HARNESS_MASK_EXTRA` | empty | Extra patterns to hide on top of the defaults, e.g. `"secrets.yaml *.sqlite"` |
 | `HARNESS_HOST_ACCESS=1` | off | Let the container reach services running on this machine. Other machines on your network are reachable either way. |
 | `HARNESS_IMAGE` | published image | Image to run |
+
+### Hidden secret files
+
+Before each run, files in the project matching these names are replaced with an empty, read-only file inside the container (folders with an empty folder). Your real files are untouched:
+
+`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.pgpass`, `credentials.json`, `service-account*.json`, `*.tfvars`, `*.tfstate`, `*.tfstate.backup`, and the folders `.aws`, `.ssh`, `.gnupg`, `.docker`, `.kube`.
+
+Files ending in `.example`, `.sample`, `.template`, `.tmpl` or `.dist` are left visible, and `node_modules`, `.git`, `.venv` and `venv` are not searched. The search goes 6 folders deep (`HARNESS_MASK_DEPTH` to change).
+
+If a project needs one of these files to run (for example `.env` for a dev server), set your own list: `HARNESS_MASK="*.pem .aws" claude`, or `HARNESS_MASK=none` to hide nothing.
+
+Limits: secrets committed to git history are still readable through `.git`, and files created during the run aren't hidden.
 
 ### Moving existing logins into the container
 
@@ -143,6 +157,8 @@ The container is meant to let agents work on a project without access to the res
 - Rootless Podman, a non-root user inside the container, no `sudo`, all Linux capabilities dropped and `no-new-privileges` set.
 - Only the project directory, the agent's own home under `~/.harness/` and a read-only `~/.gitconfig` are mounted.
 - Each agent gets only its own API keys. SSH keys and GitHub/GitLab tokens are not shared unless you opt in.
+- Common secret files in the project (`.env`, private keys, cloud credentials) are hidden from the agent.
+- Agent logins under `~/.harness` are only readable by your user.
 - Memory and process limits stop a runaway agent from overloading the host.
 - Services running on this machine can't be reached from the container unless you set `HARNESS_HOST_ACCESS=1`.
 
@@ -150,11 +166,13 @@ The container is meant to let agents work on a project without access to the res
 - **Files in the project that run on your host later.** The agent can edit anything in the project, including `.git/hooks`, `.git/config` (`core.hooksPath`, `core.fsmonitor`), `.envrc`, `.vscode/tasks.json`, `Makefile` and package scripts. Any of these can run code when you use the project outside the container. The aliases warn you if `.git/hooks` or `.git/config` changed during a run; review other changes before running them on the host.
 - **Network access.** The agent can reach the internet and other machines on your network, so it can send anything in the project or its API keys anywhere. Blocking this machine's services is best-effort: services listening on a second network interface or a VPN address of this machine may still be reachable.
 - **Whatever you opt into.** With `HARNESS_SSH=1` or `HARNESS_GIT_TOKENS=1` the agent can act as you on every server or repo those credentials reach.
-- **The agents themselves.** The image installs the latest release of each agent on every build. Each image is published with provenance and an SBOM (`docker buildx imagetools inspect cyspiegel/harness-container:latest --format '{{ json .SBOM }}'`).
+- **The agents themselves.** You're trusting each agent's vendor and their dependencies.
+
+**Supply chain:** every input to the image is pinned to an exact version and verified: base images by digest, npm agents by `agents/package-lock.json` integrity hashes, `glab` and `agy` by SHA-256/SHA-512 checksums, Harness2 by git commit, GitHub Actions by commit SHA. Updates arrive as Dependabot pull requests that build and scan before you merge. Every build is scanned with [Grype](https://github.com/anchore/grype) and fails on critical vulnerabilities that have a fix. Each published image carries provenance and an SBOM (`docker buildx imagetools inspect cyspiegel/harness-container:latest --format '{{ json .SBOM }}'`).
 
 ## Updating
 
-A new image is published every week with the latest version of each agent. To get it:
+New agent versions are released when you merge a Dependabot pull request; the image is also rebuilt weekly to pick up Debian security updates. To get the newest image:
 
 ```bash
 harness-update
@@ -168,6 +186,24 @@ To pick up changes to the aliases themselves, pull this repo and run `./install-
 |-----|----------|
 | `latest` | Newest build: every push to `main`, every release, and the weekly rebuild |
 | `X.Y.Z`, `X.Y`, `X` | Tagged releases (e.g. `1.2.3`, `1.2`, `1`) |
+
+## Updating pinned versions
+
+Dependabot (`.github/dependabot.yml`) opens weekly pull requests for:
+- the Node agents in `agents/package.json` (with `package-lock.json`)
+- the base images in the `Containerfile` `FROM` lines
+- the GitHub Actions in the workflow
+
+The rest are `ARG`s at the top of the `Containerfile`, updated by hand:
+
+| Tool | Version `ARG` | Checksum to update |
+|------|---------------|--------------------|
+| `gh` | `GH_VERSION` | none (Debian package signed by GitHub) |
+| `glab` | `GLAB_VERSION` | `GLAB_SHA256_*`, from `checksums.txt` on the [release page](https://gitlab.com/gitlab-org/cli/-/releases) |
+| `agy` | `AGY_RELEASE` | `AGY_SHA512_*`, from `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json` (and `linux_arm64.json`) |
+| Harness2 | `HARNESS2_COMMIT` | none (git commit hash) |
+
+To add or update an npm agent by hand: edit `agents/package.json`, then run `npm install --package-lock-only --ignore-scripts` in `agents/`. Install scripts are only allowed for packages listed under `allowScripts`.
 
 ## Building locally
 

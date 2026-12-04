@@ -8,6 +8,7 @@ START_MARK="# >>> harness-container aliases >>>"
 END_MARK="# <<< harness-container aliases <<<"
 
 touch "$BASHRC"
+mkdir -p "$HOME/.harness" && chmod 700 "$HOME/.harness"
 
 # Remove a block installed by this script (marked version)
 sed -i "/^${START_MARK}\$/,/^${END_MARK}\$/d" "$BASHRC"
@@ -33,12 +34,20 @@ cat << 'EOF' >> "$BASHRC"
 #   HARNESS_PIDS        process limit (default 4096)
 #   HARNESS_HOST_ACCESS=1 let the container reach services on this machine
 #                       (blocked by default; other machines on your network stay reachable)
+#   HARNESS_MASK        file/dir name patterns to hide from the agent (default: common
+#                       secret files, see _HARNESS_MASK_DEFAULT); "none" hides nothing
+#   HARNESS_MASK_EXTRA  extra patterns to hide on top of HARNESS_MASK
 #
 # Using a LiteLLM (or other OpenAI/Anthropic-compatible) gateway instead of vendor clouds:
 #   HARNESS_LLM_URL     gateway address, e.g. http://192.168.1.50:4000
 #   HARNESS_LLM_MODEL   model name from the gateway (required with HARNESS_LLM_URL)
 #   HARNESS_LLM_SMALL_MODEL  model for background/fast tasks (default: HARNESS_LLM_MODEL)
 #   HARNESS_LLM_KEY     gateway key
+_HARNESS_MASK_DEFAULT=".env .env.* *.pem *.key *.p12 *.pfx *.jks *.keystore \
+id_rsa id_dsa id_ecdsa id_ed25519 .npmrc .pypirc .netrc .git-credentials .pgpass \
+credentials.json service-account*.json *.tfvars *.tfstate *.tfstate.backup \
+.aws .ssh .gnupg .docker .kube"
+
 _run_ai_agent() {
   local cmd="$1"
   shift
@@ -94,6 +103,7 @@ _run_ai_agent() {
   # Per-agent home directory, isolated from the host's own agent configs
   local agent_home="$HOME/.harness/$cmd/home"
   mkdir -p "$agent_home"
+  chmod 700 "$HOME/.harness"
   args+=(-v "$agent_home:/home/node:z")
 
   # Git identity (read-only)
@@ -109,6 +119,10 @@ _run_ai_agent() {
       echo "harness: HARNESS_SSH=1 but no SSH agent is running; continuing without it." >&2
     fi
   fi
+
+  # Hide secret files in the project from the agent
+  _harness_mask_args "$target_dir"
+  args+=("${_HARNESS_MASK_ARGS[@]}")
 
   # Resource limits
   local mem="${HARNESS_MEMORY:-8g}"
@@ -144,6 +158,53 @@ _run_ai_agent() {
   fi
 
   return $status
+}
+
+# Builds mount arguments in _HARNESS_MASK_ARGS that cover matching files with an
+# empty read-only file and matching directories with an empty tmpfs.
+_harness_mask_args() {
+  local target_dir="$1"
+  _HARNESS_MASK_ARGS=()
+  local patterns="${HARNESS_MASK-$_HARNESS_MASK_DEFAULT}"
+  [ "$patterns" = "none" ] && patterns=""
+  patterns="$patterns ${HARNESS_MASK_EXTRA:-}"
+
+  local -
+  set -f  # patterns must reach find unexpanded
+  local match=() p
+  for p in $patterns; do
+    [ ${#match[@]} -gt 0 ] && match+=(-o)
+    match+=(-name "$p")
+  done
+  [ ${#match[@]} -eq 0 ] && return 0
+
+  local path rel hidden=() skipped=()
+  while IFS= read -r -d '' path; do
+    rel="${path#"$target_dir"/}"
+    case "$rel" in
+      *:*|*,*) skipped+=("$rel"); continue ;;
+    esac
+    if [ -d "$path" ]; then
+      _HARNESS_MASK_ARGS+=(--mount "type=tmpfs,destination=/workspace/$rel,tmpfs-size=1m")
+    else
+      _HARNESS_MASK_ARGS+=(-v "/dev/null:/workspace/$rel:ro")
+    fi
+    hidden+=("$rel")
+  done < <(find "$target_dir" -maxdepth "${HARNESS_MASK_DEPTH:-6}" \
+      \( -name node_modules -o -name .git -o -name .venv -o -name venv \) -prune -o \
+      \( -type f -o -type d \) \( "${match[@]}" \) \
+      ! -name '*.example' ! -name '*.sample' ! -name '*.template' ! -name '*.tmpl' ! -name '*.dist' \
+      -print0 -prune 2>/dev/null)
+
+  if [ ${#hidden[@]} -gt 0 ]; then
+    local shown="${hidden[*]:0:5}"
+    [ ${#hidden[@]} -gt 5 ] && shown="$shown ..."
+    echo "harness: hiding ${#hidden[@]} secret file(s) from the agent: $shown" >&2
+    echo "harness: (set HARNESS_MASK=none to disable, or HARNESS_MASK=\"...\" to choose patterns)" >&2
+  fi
+  if [ ${#skipped[@]} -gt 0 ]; then
+    echo "harness: WARNING: could not hide (name contains ':' or ','): ${skipped[*]}" >&2
+  fi
 }
 
 _harness_git_snapshot() {
