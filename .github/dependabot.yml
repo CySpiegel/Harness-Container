@@ -28,3 +28,9 @@ updates:
     groups:
       agents:
         patterns: ["*"]
+
+  # Trivy scanner image used by the workflow
+  - package-ecosystem: docker
+    directory: /.github/trivy
+    schedule:
+      interval: weekly

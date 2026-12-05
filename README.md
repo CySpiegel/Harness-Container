@@ -168,7 +168,7 @@ The container is meant to let agents work on a project without access to the res
 - **Whatever you opt into.** With `HARNESS_SSH=1` or `HARNESS_GIT_TOKENS=1` the agent can act as you on every server or repo those credentials reach.
 - **The agents themselves.** You're trusting each agent's vendor and their dependencies.
 
-**Supply chain:** every input to the image is pinned to an exact version and verified: base images by digest, npm agents by `agents/package-lock.json` integrity hashes, `glab` and `agy` by SHA-256/SHA-512 checksums, Harness2 by git commit, GitHub Actions by commit SHA. Updates arrive as Dependabot pull requests that build and scan before you merge. Every build is scanned with [Grype](https://github.com/anchore/grype) and fails on critical vulnerabilities that have a fix. Each published image carries provenance and an SBOM (`docker buildx imagetools inspect cyspiegel/harness-container:latest --format '{{ json .SBOM }}'`).
+**Supply chain:** every input to the image is pinned to an exact version and verified: base images by digest, npm agents by `agents/package-lock.json` integrity hashes, `glab` and `agy` by SHA-256/SHA-512 checksums, Harness2 by git commit, GitHub Actions by commit SHA. Updates arrive as Dependabot pull requests that build and scan before you merge. Every build is scanned with [Grype](https://github.com/anchore/grype) and [Trivy](https://github.com/aquasecurity/trivy) before anything is published. Grype fails the build on critical vulnerabilities that have a fix; Trivy fails it on high or critical vulnerabilities that have a fix, or on any secret found in the image. Known findings that can't be fixed yet are listed in `.trivyignore.yaml`, each with a reason, the file it applies to and an expiry date, after which the build fails again until someone reviews it. Trivy runs from its official image pinned by digest (`.github/trivy/Dockerfile`), against a saved copy of the image, with no access to Docker or credentials. Each published image carries provenance and an SBOM (`docker buildx imagetools inspect cyspiegel/harness-container:latest --format '{{ json .SBOM }}'`).
 
 ## Updating
 
@@ -193,6 +193,7 @@ Dependabot (`.github/dependabot.yml`) opens weekly pull requests for:
 - the Node agents in `agents/package.json` (with `package-lock.json`)
 - the base images in the `Containerfile` `FROM` lines
 - the GitHub Actions in the workflow
+- the Trivy scanner image in `.github/trivy/Dockerfile`
 
 The rest are `ARG`s at the top of the `Containerfile`, updated by hand:
 
@@ -213,6 +214,16 @@ export HARNESS_IMAGE=localhost/ai-agents  # make the aliases use it
 ```
 
 Unset `HARNESS_IMAGE` to go back to the published image.
+
+To scan a local build with the same Trivy version CI uses:
+
+```bash
+podman save -o /tmp/ai-agents.tar localhost/ai-agents
+podman run --rm -v /tmp/ai-agents.tar:/scan/image.tar:ro,z \
+  "$(sed -n 's/^FROM //p' .github/trivy/Dockerfile)" \
+  image --input /scan/image.tar --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed
+# add -v "$PWD/.trivyignore.yaml:/scan/.trivyignore.yaml:ro,z" and --ignorefile /scan/.trivyignore.yaml to match CI
+```
 
 ## License
 

@@ -50,6 +50,26 @@ jobs:
           only-fixed: true
           output-format: table
 
+      # Trivy runs from its official image (pinned in .github/trivy/Dockerfile)
+      # against a saved copy of the image; it gets no Docker socket or credentials.
+      - name: Scan image with Trivy
+        run: |
+          trivy_image="$(sed -n 's/^FROM //p' .github/trivy/Dockerfile)"
+          docker save harness-scan:local -o "$RUNNER_TEMP/image.tar"
+          trivy() {
+            docker run --rm \
+              -v "$RUNNER_TEMP/image.tar:/scan/image.tar:ro" \
+              -v "$PWD/.trivyignore.yaml:/scan/.trivyignore.yaml:ro" \
+              -v trivy-cache:/root/.cache/trivy \
+              "$trivy_image" image --input /scan/image.tar \
+              --ignorefile /scan/.trivyignore.yaml --no-progress "$@"
+          }
+          # Fail on high or critical vulnerabilities that have a fix available,
+          # except those listed (with a reason and expiry date) in .trivyignore.yaml
+          trivy --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+          # Fail on any secret baked into the image
+          trivy --scanners secret --exit-code 1
+
       - name: Log in to Docker Hub
         if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
