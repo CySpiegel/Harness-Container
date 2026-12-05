@@ -40,13 +40,19 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Scan image for vulnerabilities
+      # Grype's ignore rules are generated from .trivyignore.yaml, so both
+      # scanners share one list (and its expiry dates)
+      - name: Prepare Grype ignore rules
+        run: python3 .github/scripts/grype-ignore.py .trivyignore.yaml > "$RUNNER_TEMP/grype.yaml"
+
+      - name: Scan image with Grype
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: harness-scan:local
-          # Fail on critical vulnerabilities that have a fix available
+          config: ${{ runner.temp }}/grype.yaml
+          # Fail on high or critical vulnerabilities that have a fix available
           fail-build: true
-          severity-cutoff: critical
+          severity-cutoff: high
           only-fixed: true
           output-format: table
 
