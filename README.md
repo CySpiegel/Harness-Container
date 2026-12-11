@@ -6,6 +6,7 @@ A container image with several AI coding agents ready to run against your local 
 |------------|-------|
 | `claude`   | [Claude Code](https://www.npmjs.com/package/@anthropic-ai/claude-code) |
 | `codex`    | [OpenAI Codex CLI](https://www.npmjs.com/package/@openai/codex) |
+| `hermes`   | [Hermes Agent](https://github.com/NousResearch/hermes-agent) (Nous Research) |
 | `opencode` | [opencode](https://www.npmjs.com/package/@opencode/cli) |
 | `pi`       | [pi coding agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) |
 | `harness2` | [Google Research Harness2](https://github.com/google-research/harness2) |
@@ -37,9 +38,9 @@ The installer walks through a quick interactive setup (press Enter at any prompt
 1. **Container backend:** auto-detects Podman or Docker, and asks which to use if both are installed (`--podman` / `--docker`).
 2. **Shell config file:** auto-detects `~/.bashrc` or `~/.zshrc` from `$SHELL` (`--rc <path>`).
 3. **Image source:** pull from Docker Hub on first run, pull immediately (`--pull`), or build `harness-container:local` right away (`--build`). Whenever `harness-container:local` exists, the aliases use it automatically.
-4. **Agent selection:** install all 6 agent commands or pick a subset (`--agents "claude codex"`).
-5. **Command prefix (keep native installs alongside container installs):** optionally add any prefix to the installed commands (`--prefix <prefix>`), for example `container_` (`container_claude`, `container_codex`, ...) or `container` (`containerclaude`, `containercodex`, ...), leaving host-installed agents untouched.
-6. **Import existing logins:** if `~/.claude`, `~/.codex`, `~/.pi`, or `~/.gemini` exist on the host, optionally copy them once into isolated `~/.harness/<agent>/home` directories.
+4. **Agent selection:** install all 7 agent commands or pick a subset (`--agents "claude codex hermes"`).
+5. **Command prefix (keep native installs alongside container installs):** optionally add any prefix to the installed commands (`--prefix <prefix>`), for example `container_` (`container_claude`, `container_hermes`, ...) or `container` (`containerclaude`, `containerhermes`, ...), leaving host-installed agents untouched. The chosen prefix is stored on a single `_HARNESS_PREFIX=...` line at the top of the block in `~/.bashrc` / `~/.zshrc`, so you can change or clear it later by editing that one line and re-sourcing.
+6. **Import existing logins:** if `~/.claude`, `~/.codex`, `~/.hermes`, `~/.pi`, or `~/.gemini` exist on the host, optionally copy them once into isolated `~/.harness/<agent>/home` directories.
 7. **Default settings:** optionally set default memory/CPU limits, SSH/Git token forwarding, or a default LiteLLM gateway.
 
 ## Usage
@@ -82,6 +83,7 @@ Each agent only receives the keys it uses, if they are set in your shell:
 |-------|------------------|
 | `claude` | `ANTHROPIC_API_KEY` |
 | `codex` | `OPENAI_API_KEY` |
+| `hermes` | `OPENROUTER_API_KEY`, `NOUS_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `GLM_API_KEY`, `ZAI_API_KEY`, `KIMI_API_KEY`, `MINIMAX_API_KEY`, `DASHSCOPE_API_KEY`, `HF_TOKEN` |
 | `opencode`, `pi` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` |
 | `harness2`, `agy` | `GEMINI_API_KEY`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
 
@@ -149,6 +151,7 @@ When `HARNESS_LLM_URL` is set, no vendor API keys are passed to the container, a
 | `codex` | `/v1/responses` (OpenAI Responses) | `-c` overrides for a `litellm` provider |
 | `opencode` | `/v1/chat/completions` | `OPENCODE_CONFIG_CONTENT` with a `litellm` provider |
 | `pi` | `/v1/chat/completions` | a `litellm` provider added to `~/.pi/agent/models.json` (other providers are kept) |
+| `hermes` | `/v1/chat/completions` | `hermes config set` for the `custom` OpenAI-compatible provider + `--provider custom -m <model>` |
 | `agy`, `harness2` | not supported | they keep using Google's cloud |
 
 Pick models by their LiteLLM `model_name`; inside opencode and pi they appear as `litellm/<name>`.
@@ -251,6 +254,8 @@ You can also run `python3 .github/scripts/update-versions.py` locally at any tim
 | `agy` | `AGY_RELEASE` | `AGY_SHA512_*`, from `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json` (and `linux_arm64.json`) |
 | `skill-scanner` | `SKILL_SCANNER_VERSION` | `SKILL_SCANNER_SHA256_*` and `SKILL_SCANNER_SDIST_SHA256`, from `https://pypi.org/pypi/cisco-ai-skill-scanner/<VERSION>/json` |
 | `garak` | `GARAK_VERSION` | `GARAK_SHA256`, from `https://pypi.org/pypi/garak/<VERSION>/json` |
+| Hermes Agent | `HERMES_VERSION`, `HERMES_COMMIT` | none (git commit hash; Python dependencies verified via `uv.lock`) |
+| Python 3.14 (Hermes) | `PYTHON314_VERSION`, `PYTHON314_TAG` | `PYTHON314_SHA256_*`, from `astral-sh/python-build-standalone` release assets |
 | Harness2 | `HARNESS2_COMMIT` | none (git commit hash) |
 
 To add or update an npm agent by hand: edit `agents/package.json`, then run `npm install --package-lock-only --ignore-scripts` in `agents/`. Install scripts are only allowed for packages listed under `allowScripts`.

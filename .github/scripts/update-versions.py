@@ -158,6 +158,37 @@ def latest_harness2() -> str:
     return sha
 
 
+def latest_hermes() -> tuple[str, str]:
+    rel = http_json("https://api.github.com/repos/NousResearch/hermes-agent/releases/latest")
+    ver = rel["tag_name"].lstrip("v")
+    commits = http_json("https://api.github.com/repos/NousResearch/hermes-agent/commits?per_page=1")
+    sha = commits[0]["sha"].lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise RuntimeError(f"Unexpected hermes-agent commit SHA: {sha}")
+    return ver, sha
+
+
+def latest_python314() -> tuple[str, str, str, str]:
+    rel = http_json("https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest")
+    tag = rel["tag_name"]
+    rx = re.compile(
+        rf"^cpython-(3\.14\.\d+)\+{re.escape(tag)}-(x86_64|aarch64)-unknown-linux-gnu-install_only_stripped\.tar\.gz$"
+    )
+    found: dict[str, tuple[str, str]] = {}
+    for asset in rel.get("assets", []):
+        m = rx.match(asset.get("name", ""))
+        if not m:
+            continue
+        ver, arch = m.group(1), m.group(2)
+        digest = (asset.get("digest") or "").removeprefix("sha256:").lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            digest = http_get(asset["browser_download_url"] + ".sha256").decode("utf-8").strip().split()[0].lower()
+        found[arch] = (ver, digest)
+    if "x86_64" not in found or "aarch64" not in found or found["x86_64"][0] != found["aarch64"][0]:
+        raise RuntimeError(f"Could not find matching x86_64/aarch64 Python 3.14 assets in release {tag}")
+    return tag, found["x86_64"][0], found["x86_64"][1], found["aarch64"][1]
+
+
 def latest_skill_scanner() -> tuple[str, str, str, str]:
     meta = http_json("https://pypi.org/pypi/cisco-ai-skill-scanner/json")
     ver = meta["info"]["version"]
@@ -302,6 +333,16 @@ def update_containerfile(changes: list[str]) -> None:
 
     h2_sha = latest_harness2()
     content = replace_arg(content, "HARNESS2_COMMIT", h2_sha, changes, "harness2")
+
+    hm_ver, hm_sha = latest_hermes()
+    content = replace_arg(content, "HERMES_VERSION", hm_ver, changes, "hermes-agent release")
+    content = replace_arg(content, "HERMES_COMMIT", hm_sha, changes, "hermes-agent commit")
+
+    py_tag, py_ver, py_amd, py_arm = latest_python314()
+    content = replace_arg(content, "PYTHON314_TAG", py_tag, changes)
+    content = replace_arg(content, "PYTHON314_VERSION", py_ver, changes, "Python 3.14 (Hermes)")
+    content = replace_arg(content, "PYTHON314_SHA256_AMD64", py_amd, changes)
+    content = replace_arg(content, "PYTHON314_SHA256_ARM64", py_arm, changes)
 
     ss_ver, ss_amd, ss_arm, ss_sdist = latest_skill_scanner()
     content = replace_arg(content, "SKILL_SCANNER_VERSION", ss_ver, changes, "skill-scanner")

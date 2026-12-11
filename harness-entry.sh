@@ -99,6 +99,18 @@ case "$cmd" in
     exec pi --model "litellm/$model" "$@"
     ;;
 
+  hermes)
+    export OPENAI_BASE_URL="$url/v1"
+    export OPENAI_API_KEY="$key"
+    hermes config set model.provider custom >/dev/null 2>&1 || true
+    hermes config set model.base_url "$url/v1" >/dev/null 2>&1 || true
+    hermes config set model.default "$model" >/dev/null 2>&1 || true
+    if has_model_flag "$@"; then
+      exec hermes --provider custom "$@"
+    fi
+    exec hermes --provider custom -m "$model" "$@"
+    ;;
+
   skill-scanner|harness-skill-scan)
     export OPENAI_API_KEY="$key"
     export OPENAI_API_BASE="$url/v1"

@@ -299,7 +299,7 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ env.IMAGE }}
-          short-description: "Claude Code, Codex, opencode, pi, Harness2 and Antigravity in one isolated container"
+          short-description: "Claude Code, Codex, Hermes, opencode, pi, Harness2 and Antigravity in one isolated container"
           readme-filepath: ./README.md
 
       - name: Create GitHub Release

@@ -81,10 +81,16 @@ ARG GH_SHA256_ARM64=5bfb8243c06d2ae01f7370ebe8d04cac4ff76c46e9b0348e57489eb44151
 ARG GLAB_VERSION=1.138.0
 ARG GLAB_SHA256_AMD64=d6ed875a6dcb6daf4e333e17b22dbb423c364cc6565c5e96aad852f8a78625c3
 ARG GLAB_SHA256_ARM64=33ac9023e0815c1a3051f25189a1c5fb9cba214327bd5dcf5c2ae73ed5db969e
-ARG AGY_RELEASE=1.5.28-5974023193100288
-ARG AGY_SHA512_AMD64=011437903a2f6ecd91e7ad84730a8601429ae143efdbd3ffe1878147674bd5d083a692d6af5324dd85bb81806d7e78deacf0b97b2cb24e5a75711699597ebc11
-ARG AGY_SHA512_ARM64=1e38c0ebd06af60180a5966bbae154679b96dd1532cb90e2ca812ca4b8f0ade8cee7d2fc81a8038424beadd3f557bfdc9b7f69db9ba9fe62806b169326f98d16
+ARG AGY_RELEASE=1.5.29-4984632496750592
+ARG AGY_SHA512_AMD64=c1a8daa2fba8a7e03d2281c524bf48ff8f76d83d8f91b8dda24d9638b913eed3c98a83bc7b2d3e46ca285ce908bc363ac0d04332a37b53ffa24bab989f892c26
+ARG AGY_SHA512_ARM64=040fbdca9f8baac95744e03d5861229745861d694ef59c5c52d24b9fc430e31f99f3a355debac8692dde8a9f260e2a85842c9611d0df4dc52cf92149b3ec1b3b
 ARG HARNESS2_COMMIT=6868817518876de8fd170c6a8354daca273b6191
+ARG HERMES_VERSION=1.0.1
+ARG HERMES_COMMIT=7e0c21cc20e6498b69ad5e9b7efd98c895cd4b20
+ARG PYTHON314_TAG=20261210
+ARG PYTHON314_VERSION=3.14.11
+ARG PYTHON314_SHA256_AMD64=bb027a7f0d408e7465158d1c3d43af78adc2316ea4479304888064fe5ed5cc0e
+ARG PYTHON314_SHA256_ARM64=88836ac078fa09dfc529bcf15bbd94956fb96000bd656cb1b5f78a01bffc1de2
 ARG SKILL_SCANNER_VERSION=2.3.3
 ARG SKILL_SCANNER_SHA256_AMD64=b4941d549e0dcbebdce5d5913a785aac356f9a1de3004207a19409c3fe1b5db0
 ARG SKILL_SCANNER_SHA256_ARM64=0ce3aaf89e31684feadb6f87322565ab7476b80ea29f4ba5bf9bca06ab6049b8
@@ -114,6 +120,7 @@ RUN groupadd --gid 1000 node && \
     build-essential \
     libatomic1 \
     tini \
+    tmux \
     python3 \
     python3-venv \
     python3-pip \
@@ -204,7 +211,34 @@ open("/tmp/gk_name", "w").write(gk_url.rsplit("/", 1)[-1])' "$SKILL_SCANNER_VERS
       --with "pyasn1>=0.6.5" \
       "$gk_file"; \
     uv pip uninstall --python /opt/uv-tools/garak/bin/python pip; \
-    rm -rf "$ss_file" "$gk_file" /tmp/ss_name /tmp/gk_name /tmp/cel-out /tmp/uv-* /root/.cache/uv
+    case "$arch" in \
+      amd64) py_arch="x86_64";  py_sum="$PYTHON314_SHA256_AMD64" ;; \
+      arm64) py_arch="aarch64"; py_sum="$PYTHON314_SHA256_ARM64" ;; \
+    esac; \
+    py_tar="cpython-${PYTHON314_VERSION}+${PYTHON314_TAG}-${py_arch}-unknown-linux-gnu-install_only_stripped.tar.gz"; \
+    curl -fsSL -o "/tmp/$py_tar" \
+      "https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON314_TAG}/cpython-${PYTHON314_VERSION}%2B${PYTHON314_TAG}-${py_arch}-unknown-linux-gnu-install_only_stripped.tar.gz"; \
+    echo "$py_sum  /tmp/$py_tar" | sha256sum -c -; \
+    mkdir -p /opt/python314; \
+    tar -xzf "/tmp/$py_tar" -C /opt/python314 --strip-components=1 --no-same-owner; \
+    rm -rf "/tmp/$py_tar" /opt/python314/lib/python3.14/site-packages/pip*; \
+    mkdir -p /opt/hermes; \
+    curl -fsSL "https://github.com/NousResearch/hermes-agent/archive/${HERMES_COMMIT}.tar.gz" \
+      | tar -xz -C /opt/hermes --strip-components=1; \
+    rm -rf /opt/hermes/tests /opt/hermes/apps /opt/hermes/web /opt/hermes/website /opt/hermes/docs; \
+    sed -i "s/^version = \"0\\.0\\.0\"$/version = \"${HERMES_VERSION}\"/" /opt/hermes/pyproject.toml; \
+    sed -i '/service-account JSON/d' /opt/hermes/agent/redact_secret_sources.py; \
+    cd /opt/hermes; \
+    uv sync --python /opt/python314/bin/python3.14 --frozen --no-dev --extra anthropic --extra documents --no-install-project; \
+    uv pip install --python /opt/hermes/.venv/bin/python --no-deps -e .; \
+    printf '{"schemaVersion":2,"commit":"%s","distribution":"docker","source":"harness-container","updateMechanism":"external"}\n' \
+      "$HERMES_COMMIT" > /opt/hermes/install-stamp.json; \
+    printf 'docker\n' > /opt/hermes/.install_method; \
+    rm -f /opt/hermes/.venv/.lock; \
+    chmod -R a+rX,go-w /opt/hermes /opt/python314; \
+    ln -sf /opt/hermes/.venv/bin/hermes /usr/local/bin/hermes; \
+    ln -sf /opt/hermes/.venv/bin/hermes-acp /usr/local/bin/hermes-acp; \
+    rm -rf "$ss_file" "$gk_file" /tmp/ss_name /tmp/gk_name /tmp/cel-out /tmp/uv-* /root/.cache/uv /root/.local/bin
 
 # 6. Google Antigravity CLI (agy), pinned release, checksum-verified
 RUN set -eu; \

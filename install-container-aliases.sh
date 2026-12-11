@@ -6,7 +6,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ALL_AGENTS=(claude codex opencode pi harness2 agy)
+ALL_AGENTS=(claude codex opencode pi harness2 agy hermes)
 
 USE_DEFAULTS=0
 CLI_RUNTIME="${HARNESS_RUNTIME:-}"
@@ -36,7 +36,7 @@ Options:
       --prefix <prefix>   Prefix for agent commands (e.g. "container_" -> container_claude,
                           or "container" -> containerclaude)
       --agents <list>     Comma- or space-separated subset of:
-                          claude codex opencode pi harness2 agy (default: all)
+                          claude codex opencode pi harness2 agy hermes (default: all)
       --memory <limit>    Default memory limit (default: 8g; 0 or none for unlimited)
       --cpus <limit>      Default CPU limit (e.g. 4; none for unlimited)
       --network <mode>    Default network mode: default, none (offline), or a
@@ -327,6 +327,10 @@ fi
 if agent_selected agy && [ -d "$HOME/.gemini" ] && [ ! -d "$HOME/.harness/agy/home/.gemini" ]; then
   MIGRATABLE+=("agy (~/.gemini)")
 fi
+if agent_selected hermes && { [ -f "$HOME/.hermes/config.yaml" ] || [ -f "$HOME/.hermes/auth.json" ]; } && \
+   [ ! -d "$HOME/.harness/hermes/home/.hermes" ]; then
+  MIGRATABLE+=("hermes (~/.hermes/config.yaml, auth.json, skins)")
+fi
 
 if [ "${#MIGRATABLE[@]}" -gt 0 ] && [ "$INTERACTIVE" -eq 1 ]; then
   echo
@@ -358,6 +362,14 @@ if [ "${#MIGRATABLE[@]}" -gt 0 ] && [ "$INTERACTIVE" -eq 1 ]; then
         mkdir -p "$HOME/.harness/agy/home"
         cp -a "$HOME/.gemini" "$HOME/.harness/agy/home/"
         echo "  Copied Gemini config -> ~/.harness/agy/home/ (run '${PREFIX}agy plugin import gemini' once)"
+      fi
+      if agent_selected hermes && [ ! -d "$HOME/.harness/hermes/home/.hermes" ]; then
+        mkdir -p "$HOME/.harness/hermes/home/.hermes"
+        chmod 700 "$HOME/.harness/hermes/home/.hermes"
+        [ -f "$HOME/.hermes/config.yaml" ] && cp -a "$HOME/.hermes/config.yaml" "$HOME/.harness/hermes/home/.hermes/"
+        [ -f "$HOME/.hermes/auth.json" ] && cp -a "$HOME/.hermes/auth.json" "$HOME/.harness/hermes/home/.hermes/"
+        [ -d "$HOME/.hermes/skins" ] && cp -a "$HOME/.hermes/skins" "$HOME/.harness/hermes/home/.hermes/"
+        echo "  Copied Hermes config/auth -> ~/.harness/hermes/home/.hermes/"
       fi
       chmod 700 "$HOME/.harness"
       ;;
@@ -498,6 +510,10 @@ awk -v s="$START_MARK" -v e="$END_MARK" '
 #   HARNESS_LLM_KEY           gateway key
 HEADER
 
+  echo "# Command prefix — edit this single line and re-source to rename all commands"
+  echo "# (e.g. _HARNESS_PREFIX=container_ -> container_claude, or _HARNESS_PREFIX='' -> claude):"
+  printf '_HARNESS_PREFIX=%q\n' "$PREFIX"
+  printf '_HARNESS_AGENTS=(%s)\n' "${SELECTED_AGENTS[*]}"
   printf '_HARNESS_RUNTIME=%q\n' "$RUNTIME"
   printf '_HARNESS_DEFAULT_MEMORY=%q\n' "$DEF_MEMORY"
   printf '_HARNESS_DEFAULT_CPUS=%q\n' "$DEF_CPUS"
@@ -596,6 +612,7 @@ _run_ai_agent() {
       codex)        keys=(OPENAI_API_KEY) ;;
       opencode|pi)  keys=(ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY) ;;
       harness2|agy) keys=(GEMINI_API_KEY GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION) ;;
+      hermes)       keys=(OPENROUTER_API_KEY NOUS_API_KEY ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY DEEPSEEK_API_KEY XAI_API_KEY GLM_API_KEY ZAI_API_KEY KIMI_API_KEY MINIMAX_API_KEY DASHSCOPE_API_KEY HF_TOKEN) ;;
       garak)        keys=(OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY OPENAICOMPATIBLE_API_KEY) ;;
     esac
   fi
@@ -828,7 +845,7 @@ harness-scan() {
   case "$target" in
     -h|--help)
       cat <<'SCANHELP'
-Usage: harness-scan [claude|codex|opencode|pi|harness2|agy|all] [project-dir] [skill-scanner options...]
+Usage: harness-scan [claude|codex|opencode|pi|harness2|agy|hermes|all] [project-dir] [skill-scanner options...]
 
 Launches the container offline (--network=none) with read-only mounts, scans all
 installed skills (SKILL.md), custom commands, and MCP configs for the selected
@@ -836,6 +853,7 @@ harness (or every harness), and prints a security report.
 
 Examples:
   harness-scan claude
+  harness-scan hermes
   harness-scan codex ~/projects/my-app
   harness-scan all
   harness-scan claude --format markdown --detailed
@@ -844,11 +862,11 @@ Examples:
 SCANHELP
       return 0
       ;;
-    claude|codex|opencode|pi|harness2|agy|all)
+    claude|codex|opencode|pi|harness2|agy|hermes|all)
       [ "$#" -gt 0 ] && shift
       ;;
     *)
-      echo "harness-scan: unknown harness '$target' (expected: claude, codex, opencode, pi, harness2, agy, or all)." >&2
+      echo "harness-scan: unknown harness '$target' (expected: claude, codex, opencode, pi, harness2, agy, hermes, or all)." >&2
       return 2
       ;;
   esac
@@ -865,7 +883,7 @@ SCANHELP
 
   local agents=()
   if [ "$target" = "all" ]; then
-    agents=(claude codex opencode pi harness2 agy)
+    agents=(claude codex opencode pi harness2 agy hermes)
   else
     agents=("$target")
   fi
@@ -962,15 +980,37 @@ SCANHELP
 
   return "$overall_rc"
 }
+
+_harness_register_aliases() {
+  [ -n "${ZSH_VERSION:-}" ] && emulate -L ksh
+  local a
+  if [ -n "${_HARNESS_ACTIVE_PREFIX+x}" ] && [ "$_HARNESS_ACTIVE_PREFIX" != "$_HARNESS_PREFIX" ]; then
+    for a in claude codex opencode pi harness2 agy hermes garak; do
+      unset -f "${_HARNESS_ACTIVE_PREFIX}${a}" 2>/dev/null || true
+    done
+    if [ -n "$_HARNESS_ACTIVE_PREFIX" ]; then
+      unset -f "${_HARNESS_ACTIVE_PREFIX}harness-scan" "${_HARNESS_ACTIVE_PREFIX}harness-update" 2>/dev/null || true
+    fi
+  fi
+  case "$_HARNESS_PREFIX" in
+    "") ;;
+    [!A-Za-z_]*|*[!A-Za-z0-9_-]*)
+      echo "harness: invalid _HARNESS_PREFIX '$_HARNESS_PREFIX' (must start with letter/_ and use letters/digits/_/-)." >&2
+      return 1
+      ;;
+  esac
+  for a in "${_HARNESS_AGENTS[@]}" garak; do
+    eval "${_HARNESS_PREFIX}${a}() { _run_ai_agent ${a} \"\$@\"; }"
+  done
+  if [ -n "$_HARNESS_PREFIX" ]; then
+    eval "${_HARNESS_PREFIX}harness-scan() { harness-scan \"\$@\"; }"
+    eval "${_HARNESS_PREFIX}harness-update() { harness-update \"\$@\"; }"
+  fi
+  _HARNESS_ACTIVE_PREFIX="$_HARNESS_PREFIX"
+}
+_harness_register_aliases
 CORE
 
-  for agent in "${SELECTED_AGENTS[@]}"; do
-    printf '%s%s() { _run_ai_agent %s "$@"; }\n' "$PREFIX" "$agent" "$agent"
-  done
-  printf '%sgarak() { _run_ai_agent garak "$@"; }\n' "$PREFIX"
-  if [ -n "$PREFIX" ]; then
-    printf '%sharness-scan() { harness-scan "$@"; }\n' "$PREFIX"
-  fi
   echo "$END_MARK"
 } >> "$TMP_RC"
 mv "$TMP_RC" "$TARGET_RC"
@@ -983,4 +1023,5 @@ done
 echo
 echo "Installed harness-container functions (${RUNTIME} backend) into ${TARGET_RC}:"
 echo "  Commands: ${INSTALLED_CMDS[*]} ${PREFIX}garak (plus harness-scan and harness-update)"
+echo "  (Tip: edit _HARNESS_PREFIX in ${TARGET_RC} and re-source to change the prefix anytime.)"
 echo "Run 'source ${TARGET_RC}' or open a new terminal to use them."
