@@ -63,6 +63,7 @@ Any further arguments go to the agent, for example `claude --version`.
 | Host path | Container path | Access |
 |-----------|----------------|--------|
 | Current dir (or the directory you passed) | `/workspace` | Read-write: the project the agent works on |
+| `.git/hooks`, `.git/config`, `.envrc`, `.vscode/tasks.json` in the project | `/workspace/...` | Read-only by default (`HARNESS_ALLOW_GIT_CONFIG=1` to unlock) |
 | `~/.harness/<agent>/home` | `/home/node` | Read-write: that agent's own settings and logins |
 | `~/.gitconfig` (if it exists) | `/home/node/.gitconfig` | Read-only: so commits use your name and email |
 
@@ -89,11 +90,14 @@ Set these in your shell (or before a single command, e.g. `HARNESS_SSH=1 claude`
 
 | Variable | Default | Effect |
 |----------|---------|--------|
+| `HARNESS_NETWORK` | `default` | Network mode: `default` (internet allowed, host services isolated), `none` (completely offline), or any Podman/Docker network name (e.g. `mcp-net` to connect to MCP servers and/or a local LiteLLM container on the same container network). |
+| `HARNESS_ALLOW_GIT_CONFIG=1` | off | Allow the agent to modify `.git/hooks`, `.git/config`, `.envrc`, and `.vscode/tasks.json` (mounted read-only by default). |
+| `HARNESS_READONLY=1` | off | Mount the container root filesystem read-only (with bounded tmpfs on `/tmp` and `/var/tmp`). |
 | `HARNESS_SSH=1` | off | Forward your SSH agent so `git` over SSH works (`0` disables a saved default). The agent can then use every key loaded in your agent. |
 | `HARNESS_GIT_TOKENS=1` | off | Pass `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `GITLAB_HOST` for `gh` / `glab`. Use tokens scoped to the repos you need. |
 | `HARNESS_ENV` | empty | Extra variable names to pass, space-separated, e.g. `HARNESS_ENV="DEEPSEEK_API_KEY"` |
-| `HARNESS_MEMORY` | `8g` | Memory limit; `0` for none |
-| `HARNESS_CPUS` | none | CPU limit, e.g. `4` |
+| `HARNESS_MEMORY` | `8g` | Memory limit; `0` or `none` for unlimited |
+| `HARNESS_CPUS` | none | CPU limit, e.g. `4`; `none` for unlimited |
 | `HARNESS_PIDS` | `4096` | Process limit |
 | `HARNESS_MASK` | common secret files | Name patterns of files and folders to hide from the agent (see below); `none` hides nothing |
 | `HARNESS_MASK_EXTRA` | empty | Extra patterns to hide on top of the defaults, e.g. `"secrets.yaml *.sqlite"` |
@@ -102,9 +106,9 @@ Set these in your shell (or before a single command, e.g. `HARNESS_SSH=1 claude`
 
 ### Hidden secret files
 
-Before each run, files in the project matching these names are replaced with an empty, read-only file inside the container (folders with an empty tmpfs). Your real files are untouched:
+Before each run, files in the project matching these names are replaced with an empty, read-only file inside the container (folders with an empty tmpfs). Your real files are untouched, and MCP configuration files (such as `.mcp.json`) are intentionally left visible so agents can connect to MCP servers on your Podman/Docker network:
 
-`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.pgpass`, `credentials.json`, `service-account*.json`, `*.tfvars`, `*.tfstate`, `*.tfstate.backup`, and the folders `.aws`, `.ssh`, `.gnupg`, `.docker`, `.kube`.
+`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.npmrc`, `.yarnrc.yml`, `.pypirc`, `.netrc`, `.git-credentials`, `.pgpass`, `credentials.json`, `service-account*.json`, `*.tfvars`, `*.tfstate`, `*.tfstate.backup`, `kubeconfig`, `kubeconfig.*`, `.vault-token`, `*.kdbx`, `*.age`, and the folders `.aws`, `.ssh`, `.gnupg`, `.docker`, `.kube`.
 
 Files ending in `.example`, `.sample`, `.template`, `.tmpl` or `.dist` are left visible, and `node_modules`, `.git`, `.venv` and `venv` are not searched. The search goes 6 folders deep (`HARNESS_MASK_DEPTH` to change).
 
@@ -163,21 +167,22 @@ If LiteLLM runs on the **same machine** as the containers, set `HARNESS_HOST_ACC
 The container is meant to let agents work on a project without access to the rest of your machine.
 
 **What it protects:**
-- Built directly on `debian:trixie-slim` with a non-root user (`node`), no `sudo`, all `setuid`/`setgid` bits stripped from the filesystem, all Linux capabilities dropped (`--cap-drop=ALL`) and `no-new-privileges` set. Rootless Podman is recommended where available.
+- Built directly on `debian:trixie-slim` with a non-root user (`node`), no `sudo`, all `setuid`/`setgid` bits stripped from the filesystem, all Linux capabilities dropped (`--cap-drop=ALL`), `no-new-privileges` set, private IPC namespace (`--ipc=private`), and isolated container hostname (`--hostname harness`). Rootless Podman is recommended where available.
 - Only the project directory, the agent's own home under `~/.harness/` and a read-only `~/.gitconfig` are mounted.
+- `.git/hooks`, `.git/config`, `.envrc` and `.vscode/tasks.json` in the project are mounted read-only by default (so prompt injection cannot plant git hooks or `core.fsmonitor` / `core.sshCommand` commands that run on your host later), and any newly created `.envrc` or `.vscode/tasks.json` is flagged when the session exits.
 - Each agent gets only its own API keys. SSH keys and GitHub/GitLab tokens are not shared unless you opt in.
-- Common secret files in the project (`.env`, private keys, cloud credentials) are hidden from the agent.
+- Common secret files in the project (`.env`, private keys, cloud/Vault/Kubernetes credentials, password databases) are hidden from the agent, while leaving MCP server configs usable.
 - Agent logins under `~/.harness` are only readable by your user.
 - Memory and process limits stop a runaway agent from overloading the host.
-- Services running on this machine are isolated by default (`pasta --map-guest-addr,none` on Podman, bridge isolation without host-gateway mapping on Docker) unless you set `HARNESS_HOST_ACCESS=1`.
+- Services running on this machine are isolated by default (`pasta --map-guest-addr,none` on Podman, bridge isolation without host-gateway mapping on Docker) unless you set `HARNESS_HOST_ACCESS=1`. You can also set `HARNESS_NETWORK=none` for offline runs or `HARNESS_NETWORK=<network>` to attach directly to an isolated Podman/Docker network hosting MCP servers and/or LiteLLM (create the network with `--internal` to block all public internet egress while keeping local models and MCP servers reachable).
 
 **What it does not protect against:**
-- **Files in the project that run on your host later.** The agent can edit anything in the project, including `.git/hooks`, `.git/config` (`core.hooksPath`, `core.fsmonitor`), `.envrc`, `.vscode/tasks.json`, `Makefile` and package scripts. Any of these can run code when you use the project outside the container. The aliases warn you if `.git/hooks` or `.git/config` changed during a run; review other changes before running them on the host.
-- **Network access.** The agent can reach the internet and other machines on your network, so it can send anything in the project or its API keys anywhere. Blocking this machine's services is best-effort: services listening on a second network interface or a VPN address of this machine may still be reachable.
-- **Whatever you opt into.** With `HARNESS_SSH=1` or `HARNESS_GIT_TOKENS=1` the agent can act as you on every server or repo those credentials reach.
+- **Other project files you execute on your host later.** The agent can still edit `Makefile`, shell scripts, and `package.json` scripts inside `/workspace`. Review project diffs before running build scripts directly on the host.
+- **Network access (in default mode).** Unless `HARNESS_NETWORK=none` or an `--internal` container network is used, the agent can reach the internet and other machines on your network, so it can send anything in the project or its API keys anywhere. Blocking this machine's services is best-effort: services listening on a second network interface or a VPN address of this machine may still be reachable.
+- **Whatever you opt into.** With `HARNESS_SSH=1` or `HARNESS_GIT_TOKENS=1` the agent can act as you on every server or repo those credentials reach; with `HARNESS_ALLOW_GIT_CONFIG=1` it can edit `.git/config` and `.git/hooks`.
 - **The agents themselves.** You're trusting each agent's vendor and their dependencies.
 
-**Supply chain:** every input to the image is pinned to an exact version and verified: base images (`debian:trixie-slim`, `uv`) by multi-arch digest, Node.js 26 LTS, `gh`, `glab` and `agy` by official SHA-256/SHA-512 checksums, npm agents by `agents/package-lock.json` integrity hashes (enforcing `allowScripts` and built in an isolated builder stage so bundled `npm` is never copied into the runtime image; `npm`, `pnpm` and `yarn` run via Corepack shims), Harness2 by git commit, and GitHub Actions by commit SHA. Every Monday (and on manual workflow runs), `.github/scripts/update-versions.py` automatically bumps all pinned versions, checksums, and digests to their newest upstream releases before building without cache. Every build is scanned with [Grype](https://github.com/anchore/grype) and [Trivy](https://github.com/aquasecurity/trivy) before anything is committed back to `main` or published to Docker Hub. Both scanners fail the build on high or critical vulnerabilities that have a fix available, and Trivy also fails it on any secret found in the image. Known findings that can't be fixed yet (currently none) are listed once in `.trivyignore.yaml`, each with a reason, the file it applies to and an expiry date, after which the build fails again until someone reviews it. Trivy reads the file directly; the workflow converts it into Grype's ignore rules (`.github/scripts/grype-ignore.py`). Trivy runs from its official image pinned by digest (`.github/trivy/Dockerfile`), against a saved copy of the image, with no access to Docker or credentials. Each published image carries provenance and an SBOM (`docker buildx imagetools inspect cyspiegel/harness-container:latest --format '{{ json .SBOM }}'`).
+**Supply chain:** every input to the image is pinned to an exact version and verified: base images (`debian:trixie-slim`, `uv`) by multi-arch digest, Node.js 26 LTS, `gh`, `glab` and `agy` by official SHA-256/SHA-512 checksums, npm agents by `agents/package-lock.json` integrity hashes (enforcing `allowScripts` and built in an isolated builder stage so bundled `npm` is never copied into the runtime image; `npm`, `pnpm` and `yarn` run via Corepack shims), Harness2 by git commit, and GitHub Actions by commit SHA. Every Monday (and on manual workflow runs), `.github/scripts/update-versions.py` automatically bumps all pinned versions, checksums, and digests to their newest upstream releases before building without cache. Every build (`linux/amd64` and `linux/arm64`) is scanned with [Grype](https://github.com/anchore/grype) and [Trivy](https://github.com/aquasecurity/trivy) before anything is committed back to `main` or published to Docker Hub. Both scanners fail the build on high or critical vulnerabilities that have a fix available, and Trivy also fails it on any secret found in the image. Known findings that can't be fixed yet (currently none) are listed once in `.trivyignore.yaml`, each with a reason, the file it applies to and an expiry date, after which the build fails again until someone reviews it. Trivy reads the file directly; the workflow converts it into Grype's ignore rules (`.github/scripts/grype-ignore.py`). Trivy runs from its official image pinned by digest (`.github/trivy/Dockerfile`), against a saved copy of the image, with no access to Docker or credentials. Each published multi-arch image carries SLSA provenance, an SBOM, and a keyless [Sigstore Cosign](https://docs.sigstore.dev/) signature tied to GitHub Actions OIDC (`harness-update` verifies the signature automatically whenever `cosign` is installed on the host, while local builds via `./build.sh` work without signing or keys).
 
 ## Updating
 

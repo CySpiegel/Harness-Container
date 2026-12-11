@@ -201,6 +201,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -270,6 +271,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Create and push multi-arch manifest (linux/amd64 + linux/arm64)
+        id: manifest
         env:
           IMAGE_TAG: ${{ steps.version.outputs.image_tag }}
         run: |
@@ -280,6 +282,16 @@ jobs:
             -t "${IMAGE}:${IMAGE_TAG}" \
             $(printf "${IMAGE}@sha256:%s " *)
           docker buildx imagetools inspect "${IMAGE}:${IMAGE_TAG}"
+          manifest_digest="$(docker buildx imagetools inspect "${IMAGE}:${IMAGE_TAG}" --format '{{.Manifest.Digest}}')"
+          echo "digest=${manifest_digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign multi-arch image with Cosign (keyless OIDC)
+        env:
+          COSIGN_YES: "true"
+        run: cosign sign --yes "${IMAGE}@${{ steps.manifest.outputs.digest }}"
 
       - name: Update Docker Hub description
         uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0

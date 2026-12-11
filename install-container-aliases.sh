@@ -15,6 +15,12 @@ CLI_PREFIX=""
 CLI_PREFIX_SET=0
 CLI_AGENTS=""
 CLI_IMAGE_ACTION=""
+CLI_MEMORY=""
+CLI_CPUS=""
+CLI_CPUS_SET=0
+CLI_NETWORK=""
+CLI_SSH=""
+CLI_GIT_TOKENS=""
 
 usage() {
   cat <<'USAGE'
@@ -31,6 +37,12 @@ Options:
                           or "container" -> containerclaude)
       --agents <list>     Comma- or space-separated subset of:
                           claude codex opencode pi harness2 agy (default: all)
+      --memory <limit>    Default memory limit (default: 8g; 0 or none for unlimited)
+      --cpus <limit>      Default CPU limit (e.g. 4; none for unlimited)
+      --network <mode>    Default network mode: default, none (offline), or a
+                          Podman/Docker network name (e.g. mcp-net)
+      --ssh               Forward SSH agent by default
+      --git-tokens        Forward GitHub/GitLab tokens by default
       --build             Build harness-container:local during install
       --pull              Pull docker.io/cyspiegel/harness-container:latest during install
   -h, --help              Show this help
@@ -51,6 +63,17 @@ while [ "$#" -gt 0 ]; do
     --agents)
       [ "$#" -ge 2 ] || { echo "Error: --agents requires a list." >&2; exit 1; }
       CLI_AGENTS="$2"; shift 2 ;;
+    --memory)
+      [ "$#" -ge 2 ] || { echo "Error: --memory requires a value." >&2; exit 1; }
+      CLI_MEMORY="$2"; shift 2 ;;
+    --cpus)
+      [ "$#" -ge 2 ] || { echo "Error: --cpus requires a value." >&2; exit 1; }
+      CLI_CPUS="$2"; CLI_CPUS_SET=1; shift 2 ;;
+    --network)
+      [ "$#" -ge 2 ] || { echo "Error: --network requires a value." >&2; exit 1; }
+      CLI_NETWORK="$2"; shift 2 ;;
+    --ssh) CLI_SSH="1"; shift ;;
+    --git-tokens) CLI_GIT_TOKENS="1"; shift ;;
     --build) CLI_IMAGE_ACTION="build"; shift ;;
     --pull)  CLI_IMAGE_ACTION="pull"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -106,6 +129,37 @@ parse_agents() {
     [ "$dup" -eq 0 ] && SELECTED_AGENTS+=("$tok")
   done
   [ "${#SELECTED_AGENTS[@]}" -gt 0 ]
+}
+
+normalize_memory() {
+  case "$1" in
+    ""|default) printf '%s' "8g"; return 0 ;;
+    0|none|None|NONE|unlimited|off) printf '%s' "0"; return 0 ;;
+    *[!0-9bBkKmMgG]*|[!0-9]*) return 1 ;;
+    *) printf '%s' "$1"; return 0 ;;
+  esac
+}
+
+normalize_cpus() {
+  case "$1" in
+    ""|0|none|None|NONE|unlimited|off) printf '%s' ""; return 0 ;;
+    *)
+      if [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        printf '%s' "$1"
+        return 0
+      fi
+      return 1
+      ;;
+  esac
+}
+
+normalize_network() {
+  case "$1" in
+    ""|default|Default|DEFAULT) printf '%s' ""; return 0 ;;
+    none|None|NONE|offline|Offline) printf '%s' "none"; return 0 ;;
+    *[!A-Za-z0-9_.-]*) return 1 ;;
+    *) printf '%s' "$1"; return 0 ;;
+  esac
 }
 
 # 1. Container runtime detection / selection
@@ -313,25 +367,63 @@ fi
 # 7. Optional default runtime settings
 DEF_MEMORY="8g"
 DEF_CPUS=""
-DEF_SSH="0"
-DEF_GIT_TOKENS="0"
+DEF_NETWORK=""
+DEF_SSH="${CLI_SSH:-0}"
+DEF_GIT_TOKENS="${CLI_GIT_TOKENS:-0}"
 DEF_LLM_URL=""
 DEF_LLM_MODEL=""
 DEF_LLM_SMALL=""
 
+if [ -n "$CLI_MEMORY" ]; then
+  DEF_MEMORY="$(normalize_memory "$CLI_MEMORY")" || { echo "Error: invalid --memory '$CLI_MEMORY'." >&2; exit 1; }
+fi
+if [ "$CLI_CPUS_SET" -eq 1 ]; then
+  DEF_CPUS="$(normalize_cpus "$CLI_CPUS")" || { echo "Error: invalid --cpus '$CLI_CPUS'." >&2; exit 1; }
+fi
+if [ -n "$CLI_NETWORK" ]; then
+  DEF_NETWORK="$(normalize_network "$CLI_NETWORK")" || { echo "Error: invalid --network '$CLI_NETWORK'." >&2; exit 1; }
+fi
+
 if [ "$INTERACTIVE" -eq 1 ]; then
   echo
-  printf "Customize default resource limits, SSH/Git forwarding, or LiteLLM gateway? [y/N]: "
+  printf "Customize default resource limits, network/MCP, SSH/Git forwarding, or LiteLLM gateway? [y/N]: "
   read -r cust_ans
   case "$cust_ans" in
     y|Y|yes|YES)
-      printf "  Default memory limit [%s, or 0 for none]: " "$DEF_MEMORY"
-      read -r ans
-      [ -n "$ans" ] && DEF_MEMORY="$ans"
+      while true; do
+        printf "  Default memory limit [%s, or 0/none for unlimited]: " "$DEF_MEMORY"
+        read -r ans
+        if [ -z "$ans" ]; then
+          break
+        elif parsed="$(normalize_memory "$ans")"; then
+          DEF_MEMORY="$parsed"
+          break
+        else
+          echo "  Invalid memory limit '$ans' (use e.g. 8g, 4096m, or 0/none for unlimited)."
+        fi
+      done
 
-      printf "  Default CPU limit [none, e.g. 4]: "
-      read -r ans
-      [ -n "$ans" ] && DEF_CPUS="$ans"
+      while true; do
+        printf "  Default CPU limit [none, e.g. 4]: "
+        read -r ans
+        if parsed="$(normalize_cpus "$ans")"; then
+          DEF_CPUS="$parsed"
+          break
+        else
+          echo "  Invalid CPU limit '$ans' (enter a number like 4 or 1.5, or press Enter / type none)."
+        fi
+      done
+
+      while true; do
+        printf "  Default network mode [default, none for offline, or Podman/Docker network name for MCP]: "
+        read -r ans
+        if parsed="$(normalize_network "$ans")"; then
+          DEF_NETWORK="$parsed"
+          break
+        else
+          echo "  Invalid network name '$ans'."
+        fi
+      done
 
       printf "  Forward SSH agent by default (gives container agents use of loaded SSH keys)? [y/N]: "
       read -r ans
@@ -343,6 +435,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
 
       printf "  Default LiteLLM/gateway URL [leave blank for vendor clouds]: "
       read -r ans
+      case "$ans" in ""|none|None|NONE|off) ans="" ;; esac
       if [ -n "$ans" ]; then
         DEF_LLM_URL="$ans"
         while [ -z "$DEF_LLM_MODEL" ]; do
@@ -351,6 +444,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         done
         printf "  Default small/fast gateway model [same as %s]: " "$DEF_LLM_MODEL"
         read -r DEF_LLM_SMALL
+        case "$DEF_LLM_SMALL" in ""|none|None|NONE|same) DEF_LLM_SMALL="" ;; esac
         echo "  (Note: export HARNESS_LLM_KEY in your shell environment if your gateway requires a key.)"
       fi
       ;;
@@ -382,26 +476,32 @@ awk -v s="$START_MARK" -v e="$END_MARK" '
 # Re-run install-container-aliases.sh to change backend, prefix, or defaults.
 #
 # Per-run environment overrides (all optional):
-#   HARNESS_IMAGE            image to run (default: harness-container:local if built,
-#                            otherwise docker.io/cyspiegel/harness-container:latest)
-#   HARNESS_SSH=1            forward your SSH agent (0 to disable)
-#   HARNESS_GIT_TOKENS=1     pass GH_TOKEN, GITHUB_TOKEN, GITLAB_TOKEN, GITLAB_HOST
-#   HARNESS_ENV              extra variable names to pass through, space-separated
-#   HARNESS_MEMORY           memory limit (e.g. 8g; 0 = no limit)
-#   HARNESS_CPUS             CPU limit (e.g. 4)
-#   HARNESS_PIDS             process limit (default 4096)
-#   HARNESS_HOST_ACCESS=1    let the container reach services on this machine
-#   HARNESS_MASK             secret file/dir patterns to hide ("none" hides nothing)
-#   HARNESS_MASK_EXTRA       extra patterns to hide on top of HARNESS_MASK
-#   HARNESS_LLM_URL          LiteLLM / compatible gateway URL ("" disables a saved default)
-#   HARNESS_LLM_MODEL        model name from the gateway
-#   HARNESS_LLM_SMALL_MODEL  fast/background model name
-#   HARNESS_LLM_KEY          gateway key
+#   HARNESS_IMAGE             image to run (default: harness-container:local if built,
+#                             otherwise docker.io/cyspiegel/harness-container:latest)
+#   HARNESS_NETWORK           default, none (offline), or a Podman/Docker network name
+#                             (e.g. mcp-net to reach MCP servers / local LiteLLM)
+#   HARNESS_HOST_ACCESS=1     let the container reach services on this machine
+#   HARNESS_ALLOW_GIT_CONFIG=1 allow writing to .git/hooks, .git/config, .envrc,
+#                             and .vscode/tasks.json (mounted read-only by default)
+#   HARNESS_READONLY=1        mount container root filesystem read-only (with /tmp tmpfs)
+#   HARNESS_SSH=1             forward your SSH agent (0 to disable)
+#   HARNESS_GIT_TOKENS=1      pass GH_TOKEN, GITHUB_TOKEN, GITLAB_TOKEN, GITLAB_HOST
+#   HARNESS_ENV               extra variable names to pass through, space-separated
+#   HARNESS_MEMORY            memory limit (e.g. 8g; 0 or none = no limit)
+#   HARNESS_CPUS              CPU limit (e.g. 4; none = no limit)
+#   HARNESS_PIDS              process limit (default 4096; 0 or none = no limit)
+#   HARNESS_MASK              secret file/dir patterns to hide ("none" hides nothing)
+#   HARNESS_MASK_EXTRA        extra patterns to hide on top of HARNESS_MASK
+#   HARNESS_LLM_URL           LiteLLM / compatible gateway URL ("" disables a saved default)
+#   HARNESS_LLM_MODEL         model name from the gateway
+#   HARNESS_LLM_SMALL_MODEL   fast/background model name
+#   HARNESS_LLM_KEY           gateway key
 HEADER
 
   printf '_HARNESS_RUNTIME=%q\n' "$RUNTIME"
   printf '_HARNESS_DEFAULT_MEMORY=%q\n' "$DEF_MEMORY"
   printf '_HARNESS_DEFAULT_CPUS=%q\n' "$DEF_CPUS"
+  printf '_HARNESS_DEFAULT_NETWORK=%q\n' "$DEF_NETWORK"
   printf '_HARNESS_DEFAULT_SSH=%q\n' "$DEF_SSH"
   printf '_HARNESS_DEFAULT_GIT_TOKENS=%q\n' "$DEF_GIT_TOKENS"
   printf '_HARNESS_DEFAULT_LLM_URL=%q\n' "$DEF_LLM_URL"
@@ -409,9 +509,12 @@ HEADER
   printf '_HARNESS_DEFAULT_LLM_SMALL_MODEL=%q\n' "$DEF_LLM_SMALL"
 
   cat <<'CORE'
+# Common secret files hidden inside /workspace (MCP config files are intentionally
+# left visible so project MCP servers on your container network continue to work).
 _HARNESS_MASK_DEFAULT=".env .env.* *.pem *.key *.p12 *.pfx *.jks *.keystore \
-id_rsa id_dsa id_ecdsa id_ed25519 .npmrc .pypirc .netrc .git-credentials .pgpass \
+id_rsa id_dsa id_ecdsa id_ed25519 .npmrc .yarnrc.yml .pypirc .netrc .git-credentials .pgpass \
 credentials.json service-account*.json *.tfvars *.tfstate *.tfstate.backup \
+kubeconfig kubeconfig.* .vault-token *.kdbx *.age \
 .aws .ssh .gnupg .docker .kube"
 
 _harness_getvar() {
@@ -462,9 +565,14 @@ _run_ai_agent() {
   local llm_url="${HARNESS_LLM_URL-$_HARNESS_DEFAULT_LLM_URL}"
   local llm_model="${HARNESS_LLM_MODEL-$_HARNESS_DEFAULT_LLM_MODEL}"
   local llm_small="${HARNESS_LLM_SMALL_MODEL-$_HARNESS_DEFAULT_LLM_SMALL_MODEL}"
+  case "$llm_url" in ""|none|None|NONE|off) llm_url="" ;; esac
+  case "$llm_small" in ""|none|None|NONE|same) llm_small="" ;; esac
   local git_tokens="${HARNESS_GIT_TOKENS-$_HARNESS_DEFAULT_GIT_TOKENS}"
   local ssh_fwd="${HARNESS_SSH-$_HARNESS_DEFAULT_SSH}"
   local host_access="${HARNESS_HOST_ACCESS:-0}"
+  local net_mode="${HARNESS_NETWORK-$_HARNESS_DEFAULT_NETWORK}"
+  local allow_git_cfg="${HARNESS_ALLOW_GIT_CONFIG:-0}"
+  local readonly_root="${HARNESS_READONLY:-0}"
   local mem="${HARNESS_MEMORY-$_HARNESS_DEFAULT_MEMORY}"
   local cpus="${HARNESS_CPUS-$_HARNESS_DEFAULT_CPUS}"
 
@@ -504,14 +612,11 @@ _run_ai_agent() {
     fi
   done
 
-  # Backend- and OS-specific user mapping and host-network isolation
+  # Backend- and OS-specific user mapping
   local host_os
   host_os="$(uname -s)"
   if [ "$_HARNESS_RUNTIME" = "podman" ]; then
     args+=(--userns=keep-id:uid=1000,gid=1000)
-    if [ "$host_access" != "1" ]; then
-      args+=(--network pasta:--map-guest-addr,none)
-    fi
   else
     # On Linux, map host UID/GID directly so workspace files stay user-owned.
     # On macOS (Darwin), Docker VM VirtioFS translates ownership automatically,
@@ -519,9 +624,39 @@ _run_ai_agent() {
     if [ "$host_os" != "Darwin" ]; then
       args+=(--user "$(id -u):$(id -g)" -e HOME=/home/node)
     fi
-    if [ "$host_access" = "1" ]; then
-      args+=(--add-host=host.containers.internal:host-gateway)
-    fi
+  fi
+
+  # Network mode: default (host-isolated), none (offline), or custom Podman/Docker network (e.g. MCP)
+  case "$net_mode" in
+    ""|default|Default|DEFAULT)
+      if [ "$_HARNESS_RUNTIME" = "podman" ]; then
+        if [ "$host_access" != "1" ]; then
+          args+=(--network pasta:--map-guest-addr,none)
+        fi
+      else
+        if [ "$host_access" = "1" ]; then
+          args+=(--add-host=host.containers.internal:host-gateway)
+        fi
+      fi
+      ;;
+    none|None|NONE|offline|Offline)
+      args+=(--network=none)
+      ;;
+    *)
+      args+=(--network "$net_mode")
+      if [ "$_HARNESS_RUNTIME" = "docker" ] && [ "$host_access" = "1" ]; then
+        args+=(--add-host=host.containers.internal:host-gateway)
+      fi
+      ;;
+  esac
+
+  # Optional immutable root filesystem
+  if [ "$readonly_root" = "1" ]; then
+    args+=(
+      --read-only
+      --tmpfs /tmp:rw,nosuid,nodev,size=2g
+      --tmpfs /var/tmp:rw,nosuid,nodev,size=1g
+    )
   fi
 
   # Per-agent home directory, isolated from the host's own agent configs
@@ -551,16 +686,33 @@ _run_ai_agent() {
   _harness_mask_args "$target_dir"
   args+=("${_HARNESS_MASK_ARGS[@]}")
 
-  # Resource limits
-  if [ -n "$mem" ] && [ "$mem" != "0" ]; then args+=(--memory "$mem"); fi
-  if [ -n "$cpus" ]; then args+=(--cpus "$cpus"); fi
-  args+=(--pids-limit "${HARNESS_PIDS:-4096}")
-
-  # Snapshot git hooks/config so changes made inside the container can be flagged
-  local git_before=""
-  if [ -d "$target_dir/.git" ]; then
-    git_before="$(_harness_git_snapshot "$target_dir/.git")"
+  # Lock host-execution files (.git/hooks, .git/config, .envrc, .vscode/tasks.json)
+  # read-only inside /workspace unless HARNESS_ALLOW_GIT_CONFIG=1 is set.
+  if [ "$allow_git_cfg" != "1" ]; then
+    if [ -d "$target_dir/.git" ]; then
+      mkdir -p "$target_dir/.git/hooks"
+      args+=(-v "$target_dir/.git/hooks:/workspace/.git/hooks:ro")
+      if [ -f "$target_dir/.git/config" ]; then
+        args+=(-v "$target_dir/.git/config:/workspace/.git/config:ro")
+      fi
+    fi
+    if [ -f "$target_dir/.envrc" ]; then
+      args+=(-v "$target_dir/.envrc:/workspace/.envrc:ro")
+    fi
+    if [ -f "$target_dir/.vscode/tasks.json" ]; then
+      args+=(-v "$target_dir/.vscode/tasks.json:/workspace/.vscode/tasks.json:ro")
+    fi
   fi
+
+  # Resource limits
+  case "$mem" in ""|0|none|None|NONE|unlimited|off) ;; *) args+=(--memory "$mem") ;; esac
+  case "$cpus" in ""|0|none|None|NONE|unlimited|off) ;; *) args+=(--cpus "$cpus") ;; esac
+  local pids="${HARNESS_PIDS:-4096}"
+  case "$pids" in ""|0|none|None|NONE|unlimited|off) ;; *) args+=(--pids-limit "$pids") ;; esac
+
+  # Snapshot host-execution files so newly created ones (or edits when unlocked) are flagged
+  local exec_before
+  exec_before="$(_harness_exec_snapshot "$target_dir")"
 
   local tty_flags=(-i)
   if [ -t 0 ] && [ -t 1 ]; then tty_flags=(-it); fi
@@ -568,21 +720,20 @@ _run_ai_agent() {
   env "${envs[@]}" "$_HARNESS_RUNTIME" run "${tty_flags[@]}" --rm \
     --cap-drop=ALL \
     --security-opt=no-new-privileges \
+    --ipc=private \
+    --hostname harness \
     -v "$target_dir:/workspace:z" \
     "${args[@]}" \
     "$image" "$cmd" "$@"
   local status=$?
 
-  if [ -n "$git_before" ]; then
-    local git_after
-    git_after="$(_harness_git_snapshot "$target_dir/.git")"
-    if [ "$git_before" != "$git_after" ]; then
-      echo >&2
-      echo "harness: WARNING: the agent changed $target_dir/.git/hooks or .git/config." >&2
-      echo "harness: These can run code on your host the next time you use git there." >&2
-      echo "harness: Review them before running git outside the container:" >&2
-      diff <(echo "$git_before") <(echo "$git_after") | grep '^[<>]' >&2 || true
-    fi
+  local exec_after
+  exec_after="$(_harness_exec_snapshot "$target_dir")"
+  if [ "$exec_before" != "$exec_after" ]; then
+    echo >&2
+    echo "harness: WARNING: the agent created or changed host-executed config (.git/hooks, .git/config, .envrc, or .vscode/tasks.json) in $target_dir." >&2
+    echo "harness: Review these before using git, direnv, or VS Code on the host:" >&2
+    diff <(echo "$exec_before") <(echo "$exec_after") | grep '^[<>]' >&2 || true
   fi
 
   return $status
@@ -636,20 +787,32 @@ _harness_mask_args() {
   fi
 }
 
-_harness_git_snapshot() {
+_harness_exec_snapshot() {
   (
     cd "$1" || exit 0
     local hasher="sha256sum"
     command -v sha256sum >/dev/null 2>&1 || hasher="shasum -a 256"
-    find hooks config -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do
+    find .git/hooks .git/config .envrc .vscode/tasks.json -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do
       printf '%s  %s\n' "$($hasher < "$f" | cut -d' ' -f1)" "$f"
     done
   )
 }
 
-# Pull the newest published image from Docker Hub
+# Pull the newest published image from Docker Hub (and verify Cosign signature if cosign is installed)
 harness-update() {
-  "$_HARNESS_RUNTIME" pull "${HARNESS_IMAGE:-docker.io/cyspiegel/harness-container:latest}"
+  local pull_img="${HARNESS_IMAGE:-docker.io/cyspiegel/harness-container:latest}"
+  "$_HARNESS_RUNTIME" pull "$pull_img"
+  case "$pull_img" in
+    docker.io/cyspiegel/harness-container*|cyspiegel/harness-container*)
+      if command -v cosign >/dev/null 2>&1; then
+        echo "harness: verifying Sigstore Cosign image signature..." >&2
+        cosign verify \
+          --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+          --certificate-identity-regexp '^https://github\.com/[Cc]y[Ss]piegel/[Hh]arness-[Cc]ontainer/\.github/workflows/release\.yml@refs/(heads/main|tags/v.*)$' \
+          "$pull_img" >/dev/null && echo "harness: signature verified." >&2
+      fi
+      ;;
+  esac
   if [ -z "${HARNESS_IMAGE:-}" ] && "$_HARNESS_RUNTIME" image inspect harness-container:local >/dev/null 2>&1; then
     echo "harness: note: local build 'harness-container:local' is present and takes precedence until removed ('$_HARNESS_RUNTIME rmi harness-container:local')." >&2
   fi
