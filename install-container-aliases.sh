@@ -364,9 +364,16 @@ END_MARK="# <<< harness-container aliases <<<"
 mkdir -p "$(dirname "$TARGET_RC")"
 touch "$TARGET_RC"
 
-# Remove any previously installed block (marked or legacy unmarked)
-sed -i "/^${START_MARK}\$/,/^${END_MARK}\$/d" "$TARGET_RC"
-sed -i '/^# Shared Podman runner for AI coding agents$/,/^agy()      { _run_ai_agent agy "\$@"; }$/d' "$TARGET_RC"
+# Remove any previously installed block (marked or legacy unmarked) portably
+# across Linux and macOS (without relying on GNU vs BSD sed -i flags).
+TMP_RC="$(mktemp "${TARGET_RC}.XXXXXX")"
+awk -v s="$START_MARK" -v e="$END_MARK" '
+  $0 == s { skip = 1; next }
+  $0 == e && skip { skip = 0; next }
+  /^# Shared Podman runner for AI coding agents$/ { leg = 1; next }
+  leg && /^agy\(\)[[:space:]]*\{ _run_ai_agent agy "\$@"; \}$/ { leg = 0; next }
+  !skip && !leg { print }
+' "$TARGET_RC" > "$TMP_RC"
 
 {
   echo "$START_MARK"
@@ -439,9 +446,9 @@ _run_ai_agent() {
   image="$(_harness_resolve_image)"
 
   local target_dir
-  target_dir="$(pwd)"
+  target_dir="$(pwd -P)"
   if [ -n "${1:-}" ] && [ -d "$1" ]; then
-    target_dir="$(realpath "$1")"
+    target_dir="$(cd "$1" && pwd -P)"
     shift
     set -- . "$@"
   fi
@@ -497,14 +504,21 @@ _run_ai_agent() {
     fi
   done
 
-  # Backend-specific user mapping and host-network isolation
+  # Backend- and OS-specific user mapping and host-network isolation
+  local host_os
+  host_os="$(uname -s)"
   if [ "$_HARNESS_RUNTIME" = "podman" ]; then
     args+=(--userns=keep-id:uid=1000,gid=1000)
     if [ "$host_access" != "1" ]; then
       args+=(--network pasta:--map-guest-addr,none)
     fi
   else
-    args+=(--user "$(id -u):$(id -g)" -e HOME=/home/node)
+    # On Linux, map host UID/GID directly so workspace files stay user-owned.
+    # On macOS (Darwin), Docker VM VirtioFS translates ownership automatically,
+    # and staying on container UID 1000 (node) keeps /etc/passwd lookups (ssh/git) valid.
+    if [ "$host_os" != "Darwin" ]; then
+      args+=(--user "$(id -u):$(id -g)" -e HOME=/home/node)
+    fi
     if [ "$host_access" = "1" ]; then
       args+=(--add-host=host.containers.internal:host-gateway)
     fi
@@ -523,7 +537,10 @@ _run_ai_agent() {
 
   # SSH agent forwarding: opt-in only
   if [ "$ssh_fwd" = "1" ]; then
-    if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ]; then
+    if [ "$host_os" = "Darwin" ] && [ "$_HARNESS_RUNTIME" = "docker" ] && \
+       [ "$(docker info --format '{{.OperatingSystem}}' 2>/dev/null || true)" = "Docker Desktop" ]; then
+      args+=(-v /run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.sock -e SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock)
+    elif [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ]; then
       args+=(-v "$SSH_AUTH_SOCK:/tmp/ssh-agent.sock" -e SSH_AUTH_SOCK=/tmp/ssh-agent.sock)
     else
       echo "harness: HARNESS_SSH=1 but no SSH agent is running; continuing without it." >&2
@@ -622,8 +639,10 @@ _harness_mask_args() {
 _harness_git_snapshot() {
   (
     cd "$1" || exit 0
+    local hasher="sha256sum"
+    command -v sha256sum >/dev/null 2>&1 || hasher="shasum -a 256"
     find hooks config -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do
-      printf '%s  %s\n' "$(sha256sum < "$f" | cut -d' ' -f1)" "$f"
+      printf '%s  %s\n' "$($hasher < "$f" | cut -d' ' -f1)" "$f"
     done
   )
 }
@@ -641,7 +660,8 @@ CORE
     printf '%s%s() { _run_ai_agent %s "$@"; }\n' "$PREFIX" "$agent" "$agent"
   done
   echo "$END_MARK"
-} >> "$TARGET_RC"
+} >> "$TMP_RC"
+mv "$TMP_RC" "$TARGET_RC"
 
 INSTALLED_CMDS=()
 for agent in "${SELECTED_AGENTS[@]}"; do

@@ -9,7 +9,8 @@ on:
   schedule:
     # Weekly hands-off update + uncached rebuild (Mondays 06:00 UTC):
     # bumps all pinned versions/checksums/digests, picks up Debian security
-    # updates, scans with Grype and Trivy, and publishes a dated release.
+    # updates, scans both amd64 and arm64 with Grype and Trivy, and publishes
+    # a multi-arch dated release.
     - cron: "0 6 * * 1"
   workflow_dispatch:
     inputs:
@@ -28,42 +29,95 @@ env:
 
 # Actions are pinned to full commit SHAs (Dependabot keeps them updated)
 jobs:
-  build:
+  prepare:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      has_updates: ${{ steps.bump.outputs.has_updates }}
     steps:
       - name: Checkout
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.update_versions != false)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Auto-update pinned versions
+        id: bump
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.update_versions != false)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPDATE_SUMMARY_FILE: ${{ runner.temp }}/update-summary.md
-        run: python3 .github/scripts/update-versions.py
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/updates"
+          UPDATE_SUMMARY_FILE="$RUNNER_TEMP/updates/update-summary.md" \
+            python3 .github/scripts/update-versions.py
+          if ! git diff --quiet; then
+            git diff --binary > "$RUNNER_TEMP/updates/updates.patch"
+            echo "has_updates=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload version updates patch
+        if: steps.bump.outputs.has_updates == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: version-updates
+          path: ${{ runner.temp }}/updates
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download version updates patch
+        if: needs.prepare.outputs.has_updates == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: version-updates
+          path: ${{ runner.temp }}/updates
+
+      - name: Apply version updates patch
+        if: needs.prepare.outputs.has_updates == 'true'
+        run: git apply "$RUNNER_TEMP/updates/updates.patch"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build image for scanning
+      - name: Build image for scanning (${{ matrix.platform }})
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: Containerfile
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           load: true
           tags: harness-scan:local
           no-cache: ${{ github.event_name == 'schedule' }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
 
       # Grype's ignore rules are generated from .trivyignore.yaml, so both
       # scanners share one list (and its expiry dates)
       - name: Prepare Grype ignore rules
         run: python3 .github/scripts/grype-ignore.py .trivyignore.yaml > "$RUNNER_TEMP/grype.yaml"
 
-      - name: Scan image with Grype
+      - name: Scan image with Grype (${{ matrix.arch }})
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: harness-scan:local
@@ -76,7 +130,7 @@ jobs:
 
       # Trivy runs from its official image (pinned in .github/trivy/Dockerfile)
       # against a saved copy of the image; it gets no Docker socket or credentials.
-      - name: Scan image with Trivy
+      - name: Scan image with Trivy (${{ matrix.arch }})
         run: |
           trivy_image="$(sed -n 's/^FROM //p' .github/trivy/Dockerfile)"
           docker save harness-scan:local -o "$RUNNER_TEMP/image.tar"
@@ -94,24 +148,86 @@ jobs:
           # Fail on any secret baked into the image
           trivy --scanners secret --exit-code 1
 
-      # Only reached after both Grype and Trivy pass. Commits any auto-bumped
-      # pins back to main (GITHUB_TOKEN pushes do not trigger another workflow run)
-      # and computes today's CalVer release tag (vYYYY.MM.DD, or vYYYY.MM.DD-2, ...).
-      - name: Commit updated pins and determine release version
+      - name: Log in to Docker Hub
         if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract OCI metadata
+        if: github.event_name != 'pull_request'
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+
+      # Reuses the layers built above from cache; pushes by digest (no tag clutter)
+      # with provenance and SBOM attestations so the release job can assemble
+      # one multi-arch manifest list after both amd64 and arm64 succeed.
+      - name: Push ${{ matrix.platform }} image by digest
+        if: github.event_name != 'pull_request'
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest="${{ steps.push.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: [prepare, build]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download version updates patch
+        if: needs.prepare.outputs.has_updates == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: version-updates
+          path: ${{ runner.temp }}/updates
+
+      # Only reached after BOTH amd64 and arm64 passed build, Grype, and Trivy.
+      - name: Commit updated pins and determine release version
         id: version
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+          if [ "${{ needs.prepare.outputs.has_updates }}" = "true" ] && [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            git apply "$RUNNER_TEMP/updates/updates.patch"
             git add Containerfile .github/trivy/Dockerfile agents/package.json agents/package-lock.json
             if ! git diff --cached --quiet; then
               git config user.name "github-actions[bot]"
               git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
               summary=""
-              if [ -s "$RUNNER_TEMP/update-summary.md" ]; then
-                summary="$(cat "$RUNNER_TEMP/update-summary.md")"
+              if [ -s "$RUNNER_TEMP/updates/update-summary.md" ]; then
+                summary="$(cat "$RUNNER_TEMP/updates/update-summary.md")"
               fi
               git commit -m "Auto-update pinned container versions" -m "$summary"
               git push origin HEAD:main
@@ -137,44 +253,35 @@ jobs:
           echo "release_sha=${release_sha}" >> "$GITHUB_OUTPUT"
           echo "Selected release tag: ${git_tag} (Docker Hub: ${IMAGE}:${image_tag})"
 
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - name: Log in to Docker Hub
-        if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Generate image tags
-        if: github.event_name != 'pull_request'
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.IMAGE }}
-          flavor: latest=false
-          tags: |
-            type=raw,value=latest
-            type=raw,value=${{ steps.version.outputs.image_tag }}
-          labels: |
-            org.opencontainers.image.revision=${{ steps.version.outputs.release_sha }}
-            org.opencontainers.image.version=${{ steps.version.outputs.image_tag }}
-
-      # Reuses the layers built above from cache; adds provenance and SBOM attestations
-      - name: Push image
-        if: github.event_name != 'pull_request' && steps.meta.outputs.tags != ''
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: Containerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          provenance: mode=max
-          sbom: true
+      - name: Create and push multi-arch manifest (linux/amd64 + linux/arm64)
+        env:
+          IMAGE_TAG: ${{ steps.version.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/digests"
+          docker buildx imagetools create \
+            -t "${IMAGE}:latest" \
+            -t "${IMAGE}:${IMAGE_TAG}" \
+            $(printf "${IMAGE}@sha256:%s " *)
+          docker buildx imagetools inspect "${IMAGE}:${IMAGE_TAG}"
 
       - name: Update Docker Hub description
-        if: github.event_name != 'pull_request'
         uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -184,7 +291,6 @@ jobs:
           readme-filepath: ./README.md
 
       - name: Create GitHub Release
-        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GIT_TAG: ${{ steps.version.outputs.git_tag }}
@@ -197,9 +303,9 @@ jobs:
             git push origin "refs/tags/${GIT_TAG}"
           fi
           if ! gh release view "${GIT_TAG}" >/dev/null 2>&1; then
-            notes="Docker Hub image: \`docker.io/${IMAGE}:${IMAGE_TAG}\` (also tagged \`docker.io/${IMAGE}:latest\`)"
-            if [ -s "$RUNNER_TEMP/update-summary.md" ]; then
-              notes="${notes}"$'\n\n### Auto-updated pinned versions\n'"$(cat "$RUNNER_TEMP/update-summary.md")"
+            notes="Multi-arch Docker Hub image (\`linux/amd64\`, \`linux/arm64\` / Apple Silicon): \`docker.io/${IMAGE}:${IMAGE_TAG}\` (also tagged \`docker.io/${IMAGE}:latest\`)"
+            if [ -s "$RUNNER_TEMP/updates/update-summary.md" ]; then
+              notes="${notes}"$'\n\n### Auto-updated pinned versions\n'"$(cat "$RUNNER_TEMP/updates/update-summary.md")"
             fi
             gh release create "${GIT_TAG}" \
               --verify-tag \

@@ -17,12 +17,12 @@ The image also includes:
 - **Build:** `build-essential` (gcc, g++, make), Node.js 26 LTS with `npm`/`pnpm`/`yarn` via Corepack, Python 3 with `uv`
 - **Process handling:** `tini`
 
-Image: [`docker.io/cyspiegel/harness-container`](https://hub.docker.com/r/cyspiegel/harness-container)
+Image: [`docker.io/cyspiegel/harness-container`](https://hub.docker.com/r/cyspiegel/harness-container) (`linux/amd64` and `linux/arm64` / Apple Silicon)
 Source: [github.com/CySpiegel/Harness-Container](https://github.com/CySpiegel/Harness-Container)
 
 ## Quick start
 
-Requires [Podman](https://podman.io/) (rootless recommended) or [Docker](https://www.docker.com/), and `bash` or `zsh`.
+Works on Linux (`x86_64` and `arm64`) and macOS (Apple Silicon and Intel). Requires [Podman](https://podman.io/) (rootless recommended) or [Docker](https://www.docker.com/), and `bash` or `zsh`.
 
 ```bash
 git clone https://github.com/CySpiegel/Harness-Container.git
@@ -190,6 +190,8 @@ harness-update
 To pick up changes to the aliases or reconfigure your prefix, backend or defaults, pull this repo and run `./install-container-aliases.sh` again. It replaces the previous block instead of adding a duplicate.
 
 ## Image tags
+
+Every published tag is a multi-arch manifest supporting `linux/amd64` and `linux/arm64` (native on Apple Silicon Macs and ARM64 Linux):
 
 | Tag | Contents |
 |-----|----------|
