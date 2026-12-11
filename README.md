@@ -177,11 +177,11 @@ The container is meant to let agents work on a project without access to the res
 - **Whatever you opt into.** With `HARNESS_SSH=1` or `HARNESS_GIT_TOKENS=1` the agent can act as you on every server or repo those credentials reach.
 - **The agents themselves.** You're trusting each agent's vendor and their dependencies.
 
-**Supply chain:** every input to the image is pinned to an exact version and verified: base images (`debian:trixie-slim`, `uv`) by multi-arch digest, Node.js 26 LTS, `gh`, `glab` and `agy` by official SHA-256/SHA-512 checksums, npm agents by `agents/package-lock.json` integrity hashes (built in an isolated builder stage so bundled `npm` is never copied into the runtime image; `npm`, `pnpm` and `yarn` run via Corepack shims), Harness2 by git commit, and GitHub Actions by commit SHA. Updates arrive as Dependabot pull requests that build and scan before you merge. Every build is scanned with [Grype](https://github.com/anchore/grype) and [Trivy](https://github.com/aquasecurity/trivy) before anything is published. Both scanners fail the build on high or critical vulnerabilities that have a fix available, and Trivy also fails it on any secret found in the image. Known findings that can't be fixed yet (currently none) are listed once in `.trivyignore.yaml`, each with a reason, the file it applies to and an expiry date, after which the build fails again until someone reviews it. Trivy reads the file directly; the workflow converts it into Grype's ignore rules (`.github/scripts/grype-ignore.py`). Trivy runs from its official image pinned by digest (`.github/trivy/Dockerfile`), against a saved copy of the image, with no access to Docker or credentials. Each published image carries provenance and an SBOM (`docker buildx imagetools inspect cyspiegel/harness-container:latest --format '{{ json .SBOM }}'`).
+**Supply chain:** every input to the image is pinned to an exact version and verified: base images (`debian:trixie-slim`, `uv`) by multi-arch digest, Node.js 26 LTS, `gh`, `glab` and `agy` by official SHA-256/SHA-512 checksums, npm agents by `agents/package-lock.json` integrity hashes (enforcing `allowScripts` and built in an isolated builder stage so bundled `npm` is never copied into the runtime image; `npm`, `pnpm` and `yarn` run via Corepack shims), Harness2 by git commit, and GitHub Actions by commit SHA. Every Monday (and on manual workflow runs), `.github/scripts/update-versions.py` automatically bumps all pinned versions, checksums, and digests to their newest upstream releases before building without cache. Every build is scanned with [Grype](https://github.com/anchore/grype) and [Trivy](https://github.com/aquasecurity/trivy) before anything is committed back to `main` or published to Docker Hub. Both scanners fail the build on high or critical vulnerabilities that have a fix available, and Trivy also fails it on any secret found in the image. Known findings that can't be fixed yet (currently none) are listed once in `.trivyignore.yaml`, each with a reason, the file it applies to and an expiry date, after which the build fails again until someone reviews it. Trivy reads the file directly; the workflow converts it into Grype's ignore rules (`.github/scripts/grype-ignore.py`). Trivy runs from its official image pinned by digest (`.github/trivy/Dockerfile`), against a saved copy of the image, with no access to Docker or credentials. Each published image carries provenance and an SBOM (`docker buildx imagetools inspect cyspiegel/harness-container:latest --format '{{ json .SBOM }}'`).
 
 ## Updating
 
-New agent versions are released when you merge a Dependabot pull request; the image is also rebuilt weekly to pick up Debian security updates. To get the newest published image:
+Every push to `main` and every Monday scheduled rebuild automatically cuts a new date-based GitHub Release (`vYYYY.MM.DD`) and publishes matching `YYYY.MM.DD` and `latest` tags to Docker Hub after passing both vulnerability scanners. To pull the newest published image:
 
 ```bash
 harness-update
@@ -193,18 +193,19 @@ To pick up changes to the aliases or reconfigure your prefix, backend or default
 
 | Tag | Contents |
 |-----|----------|
-| `latest` | Newest build: every push to `main`, every release, and the weekly rebuild |
-| `X.Y.Z`, `X.Y`, `X` | Tagged releases (e.g. `1.2.3`, `1.2`, `1`) |
+| `latest` | Newest build: every push to `main` and every weekly Monday update/rebuild |
+| `YYYY.MM.DD` (or `YYYY.MM.DD-N`) | Date-stamped release matching the `vYYYY.MM.DD` GitHub Release (e.g. `2026.12.11`, `2026.12.11-2` if multiple releases occur on the same UTC day) |
 
 ## Updating pinned versions
 
-Dependabot (`.github/dependabot.yml`) opens weekly pull requests for:
-- the Node agents in `agents/package.json` (with `package-lock.json`)
-- the base images in the `Containerfile` `FROM` lines
-- the GitHub Actions in the workflow
-- the Trivy scanner image in `.github/trivy/Dockerfile`
+All container inputs are updated automatically every Monday (and whenever the workflow is triggered manually via `workflow_dispatch`) by `.github/scripts/update-versions.py`, and committed to `main` only after the build, Grype scan, and Trivy scan succeed:
+- base image multi-arch digests (`debian:trixie-slim`, `uv`, and `.github/trivy/Dockerfile`)
+- the Node agents in `agents/package.json` and `agents/package-lock.json` (rejecting any unexpected dependency install scripts outside `allowScripts`)
+- all `Containerfile` `ARG`s and their official checksums (`NODE_VERSION`, `GH_VERSION`, `GLAB_VERSION`, `AGY_RELEASE`, `HARNESS2_COMMIT`)
 
-The rest are `ARG`s at the top of the `Containerfile`, updated by hand:
+Dependabot (`.github/dependabot.yml`) opens weekly pull requests for the pinned GitHub Actions commit SHAs in `.github/workflows/release.yml`.
+
+You can also run `python3 .github/scripts/update-versions.py` locally at any time, or edit any `ARG` at the top of `Containerfile` by hand:
 
 | Tool | Version `ARG` | Checksum to update |
 |------|---------------|--------------------|

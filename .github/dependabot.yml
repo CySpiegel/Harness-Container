@@ -1,5 +1,7 @@
-# Opens weekly pull requests to update pinned versions. Each PR runs the
-# build and vulnerability scan; review the changes and merge to release.
+# Container base images, Node LTS, CLIs, npm agents, and the Trivy scanner
+# image are auto-updated weekly (and scanned before committing/publishing)
+# by .github/scripts/update-versions.py in .github/workflows/release.yml.
+# Dependabot keeps the GitHub Actions SHAs in .github/workflows/ updated.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -9,24 +11,3 @@ updates:
     groups:
       actions:
         patterns: ["*"]
-
-  # Base images in the FROM lines of Containerfile
-  - package-ecosystem: docker
-    directory: /
-    schedule:
-      interval: weekly
-
-  # Node-based agents (agents/package.json + package-lock.json)
-  - package-ecosystem: npm
-    directory: /agents
-    schedule:
-      interval: weekly
-    groups:
-      agents:
-        patterns: ["*"]
-
-  # Trivy scanner image used by the workflow
-  - package-ecosystem: docker
-    directory: /.github/trivy
-    schedule:
-      interval: weekly

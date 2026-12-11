@@ -3,13 +3,24 @@ name: Build and release image
 on:
   push:
     branches: [main]
-    tags: ["v*.*.*"]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   schedule:
-    # Weekly rebuild without cache to pick up Debian security updates (Mondays 06:00 UTC)
+    # Weekly hands-off update + uncached rebuild (Mondays 06:00 UTC):
+    # bumps all pinned versions/checksums/digests, picks up Debian security
+    # updates, scans with Grype and Trivy, and publishes a dated release.
     - cron: "0 6 * * 1"
   workflow_dispatch:
+    inputs:
+      update_versions:
+        description: "Auto-update all pinned container versions before building"
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Override with a repository variable DOCKERHUB_IMAGE if you want a different name
@@ -20,10 +31,17 @@ jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Auto-update pinned versions
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.update_versions != false)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPDATE_SUMMARY_FILE: ${{ runner.temp }}/update-summary.md
+        run: python3 .github/scripts/update-versions.py
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -76,6 +94,49 @@ jobs:
           # Fail on any secret baked into the image
           trivy --scanners secret --exit-code 1
 
+      # Only reached after both Grype and Trivy pass. Commits any auto-bumped
+      # pins back to main (GITHUB_TOKEN pushes do not trigger another workflow run)
+      # and computes today's CalVer release tag (vYYYY.MM.DD, or vYYYY.MM.DD-2, ...).
+      - name: Commit updated pins and determine release version
+        if: github.event_name != 'pull_request'
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            git add Containerfile .github/trivy/Dockerfile agents/package.json agents/package-lock.json
+            if ! git diff --cached --quiet; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              summary=""
+              if [ -s "$RUNNER_TEMP/update-summary.md" ]; then
+                summary="$(cat "$RUNNER_TEMP/update-summary.md")"
+              fi
+              git commit -m "Auto-update pinned container versions" -m "$summary"
+              git push origin HEAD:main
+            fi
+          fi
+
+          release_sha="$(git rev-parse HEAD)"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            git_tag="${GITHUB_REF#refs/tags/}"
+          else
+            today="$(date -u +%Y.%m.%d)"
+            existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v${today}" --jq '.[].ref' || true)"
+            git_tag="v${today}"
+            n=2
+            while printf '%s\n' "$existing" | grep -qx "refs/tags/${git_tag}"; do
+              git_tag="v${today}-${n}"
+              n=$((n + 1))
+            done
+          fi
+          image_tag="${git_tag#v}"
+          echo "git_tag=${git_tag}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${image_tag}" >> "$GITHUB_OUTPUT"
+          echo "release_sha=${release_sha}" >> "$GITHUB_OUTPUT"
+          echo "Selected release tag: ${git_tag} (Docker Hub: ${IMAGE}:${image_tag})"
+
       - name: Log in to Docker Hub
         if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -84,18 +145,18 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Generate image tags
+        if: github.event_name != 'pull_request'
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
-          # latest: pushes to main, weekly rebuilds, and version tags (v1.2.3)
-          # X.Y.Z / X.Y / X: only when a version tag is pushed
           flavor: latest=false
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
+            type=raw,value=latest
+            type=raw,value=${{ steps.version.outputs.image_tag }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.version.outputs.release_sha }}
+            org.opencontainers.image.version=${{ steps.version.outputs.image_tag }}
 
       # Reuses the layers built above from cache; adds provenance and SBOM attestations
       - name: Push image
@@ -113,7 +174,7 @@ jobs:
           sbom: true
 
       - name: Update Docker Hub description
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request'
         uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -121,3 +182,28 @@ jobs:
           repository: ${{ env.IMAGE }}
           short-description: "Claude Code, Codex, opencode, pi, Harness2 and Antigravity in one isolated container"
           readme-filepath: ./README.md
+
+      - name: Create GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_TAG: ${{ steps.version.outputs.git_tag }}
+          IMAGE_TAG: ${{ steps.version.outputs.image_tag }}
+          RELEASE_SHA: ${{ steps.version.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          if ! git ls-remote --exit-code --tags origin "refs/tags/${GIT_TAG}" >/dev/null 2>&1; then
+            git tag "${GIT_TAG}" "${RELEASE_SHA}"
+            git push origin "refs/tags/${GIT_TAG}"
+          fi
+          if ! gh release view "${GIT_TAG}" >/dev/null 2>&1; then
+            notes="Docker Hub image: \`docker.io/${IMAGE}:${IMAGE_TAG}\` (also tagged \`docker.io/${IMAGE}:latest\`)"
+            if [ -s "$RUNNER_TEMP/update-summary.md" ]; then
+              notes="${notes}"$'\n\n### Auto-updated pinned versions\n'"$(cat "$RUNNER_TEMP/update-summary.md")"
+            fi
+            gh release create "${GIT_TAG}" \
+              --verify-tag \
+              --title "${GIT_TAG}" \
+              --generate-notes \
+              --notes "${notes}"
+          fi
