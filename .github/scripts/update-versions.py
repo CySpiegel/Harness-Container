@@ -158,6 +158,40 @@ def latest_harness2() -> str:
     return sha
 
 
+def latest_skill_scanner() -> tuple[str, str, str, str]:
+    meta = http_json("https://pypi.org/pypi/cisco-ai-skill-scanner/json")
+    ver = meta["info"]["version"]
+    urls = meta["releases"].get(ver, [])
+    amd64 = next(
+        (u["digests"]["sha256"].lower() for u in urls if u["filename"].endswith("manylinux_2_17_x86_64.whl")),
+        None,
+    )
+    arm64 = next(
+        (u["digests"]["sha256"].lower() for u in urls if u["filename"].endswith("manylinux_2_17_aarch64.whl")),
+        None,
+    )
+    sdist = next(
+        (u["digests"]["sha256"].lower() for u in urls if u["filename"].endswith(".tar.gz")),
+        None,
+    )
+    if not amd64 or not arm64 or not sdist:
+        raise RuntimeError(f"Missing wheel or sdist for cisco-ai-skill-scanner {ver}")
+    return ver, amd64, arm64, sdist
+
+
+def latest_garak() -> tuple[str, str]:
+    meta = http_json("https://pypi.org/pypi/garak/json")
+    ver = meta["info"]["version"]
+    urls = meta["releases"].get(ver, [])
+    sha = next(
+        (u["digests"]["sha256"].lower() for u in urls if u["filename"].endswith("-py3-none-any.whl")),
+        None,
+    )
+    if not sha:
+        raise RuntimeError(f"Missing universal wheel for garak {ver}")
+    return ver, sha
+
+
 def latest_uv() -> tuple[str, str]:
     rel = http_json("https://api.github.com/repos/astral-sh/uv/releases/latest")
     ver = rel["tag_name"].lstrip("v")
@@ -168,6 +202,16 @@ def latest_uv() -> tuple[str, str]:
         "https://ghcr.io/token?scope=repository:astral-sh/uv:pull",
     )
     return ver, digest
+
+
+def latest_golang_trixie() -> tuple[str, str]:
+    # Tracks current Go 1.x-trixie multi-arch index digest on Docker Hub
+    return "1.27-trixie", oci_index_digest(
+        "registry-1.docker.io",
+        "library/golang",
+        "1.27-trixie",
+        "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/golang:pull",
+    )
 
 
 def latest_debian_trixie_slim() -> str:
@@ -193,11 +237,11 @@ def latest_trivy() -> tuple[str, str]:
 
 def replace_arg(content: str, name: str, new_val: str, changes: list[str], label: str | None = None) -> str:
     pattern = re.compile(rf"^(ARG {re.escape(name)}=)(.+)$", re.MULTILINE)
-    m = pattern.search(content)
-    if not m:
+    matches = list(pattern.finditer(content))
+    if not matches:
         raise RuntimeError(f"ARG {name} not found in Containerfile")
-    old_val = m.group(2).strip()
-    if old_val != new_val:
+    old_val = matches[0].group(2).strip()
+    if any(m.group(2).strip() != new_val for m in matches):
         if label:
             changes.append(f"- {label}: `{old_val}` -> `{new_val}`")
         content = pattern.sub(rf"\g<1>{new_val}", content)
@@ -216,6 +260,15 @@ def update_containerfile(changes: list[str]) -> None:
     if m.group(1) != uv_ver or m.group(2) != uv_digest:
         changes.append(f"- uv: `{m.group(1)}` -> `{uv_ver}`")
         content = uv_pat.sub(f"FROM ghcr.io/astral-sh/uv:{uv_ver}@{uv_digest} AS uv", content)
+
+    go_tag, go_digest = latest_golang_trixie()
+    go_pat = re.compile(r"^FROM golang:([^\s@]+)@(sha256:[0-9a-f]{64}) AS cel-builder$", re.MULTILINE)
+    gm = go_pat.search(content)
+    if not gm:
+        raise RuntimeError("golang FROM line not found in Containerfile")
+    if gm.group(1) != go_tag or gm.group(2) != go_digest:
+        changes.append(f"- golang builder ({go_tag}): `{gm.group(2)[:19]}...` -> `{go_digest[:19]}...`")
+        content = go_pat.sub(f"FROM golang:{go_tag}@{go_digest} AS cel-builder", content)
 
     deb_digest = latest_debian_trixie_slim()
     deb_pat = re.compile(r"^(FROM debian:trixie-slim@)(sha256:[0-9a-f]{64})(.*)$", re.MULTILINE)
@@ -249,6 +302,16 @@ def update_containerfile(changes: list[str]) -> None:
 
     h2_sha = latest_harness2()
     content = replace_arg(content, "HARNESS2_COMMIT", h2_sha, changes, "harness2")
+
+    ss_ver, ss_amd, ss_arm, ss_sdist = latest_skill_scanner()
+    content = replace_arg(content, "SKILL_SCANNER_VERSION", ss_ver, changes, "skill-scanner")
+    content = replace_arg(content, "SKILL_SCANNER_SDIST_SHA256", ss_sdist, changes)
+    content = replace_arg(content, "SKILL_SCANNER_SHA256_AMD64", ss_amd, changes)
+    content = replace_arg(content, "SKILL_SCANNER_SHA256_ARM64", ss_arm, changes)
+
+    gk_ver, gk_sha = latest_garak()
+    content = replace_arg(content, "GARAK_VERSION", gk_ver, changes, "garak")
+    content = replace_arg(content, "GARAK_SHA256", gk_sha, changes)
 
     path.write_text(content, encoding="utf-8")
 

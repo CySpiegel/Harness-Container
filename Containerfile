@@ -6,6 +6,28 @@
 
 FROM ghcr.io/astral-sh/uv:0.13.14@sha256:c27ad011934a5ce853963fef628d402706dac38f6621bf9ccdae416e8fb225e8 AS uv
 
+# Stage 0b: compile cisco-ai-skill-scanner's Go CEL helper with patched Go 1.27+
+# so the image does not inherit Go stdlib CVEs from the upstream prebuilt wheel binary.
+FROM golang:1.27-trixie@sha256:ca6998586c00a2d9337f4ba25f3548ca39a5973b3f15e3d8353ed46fbb330fa2 AS cel-builder
+ARG SKILL_SCANNER_VERSION=2.3.3
+ARG SKILL_SCANNER_SDIST_SHA256=928fa81f77c46f10d58160d2126e95aa2a6ed1797190e2bce3cd0eb1eb971b5a
+RUN set -eu; \
+    python3 -c 'import json, sys, urllib.request; \
+ver = sys.argv[1]; \
+d = json.loads(urllib.request.urlopen(f"https://pypi.org/pypi/cisco-ai-skill-scanner/{ver}/json", timeout=30).read()); \
+url = next(u["url"] for u in d["urls"] if u["filename"].endswith(".tar.gz")); \
+urllib.request.urlretrieve(url, "/tmp/ss.tar.gz")' "$SKILL_SCANNER_VERSION" 2>/dev/null || \
+    (apt-get update && apt-get install -y --no-install-recommends jq curl ca-certificates && \
+     url="$(curl -fsSL "https://pypi.org/pypi/cisco-ai-skill-scanner/${SKILL_SCANNER_VERSION}/json" | jq -r '.urls[] | select(.filename | endswith(".tar.gz")) | .url')" && \
+     curl -fsSL -o /tmp/ss.tar.gz "$url"); \
+    echo "$SKILL_SCANNER_SDIST_SHA256  /tmp/ss.tar.gz" | sha256sum -c -; \
+    mkdir -p /tmp/ss && tar -xzf /tmp/ss.tar.gz -C /tmp/ss --strip-components=1; \
+    if ! command -v python3 >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*; \
+    fi; \
+    cd /tmp/ss; \
+    python3 scripts/build_cel_helper.py --output-dir /out --helper-version "$SKILL_SCANNER_VERSION"
+
 # Stage 1: install Node.js LTS from official checksum-verified tarball, use its
 # bundled npm once to install /opt/agents from package-lock.json, then strip npm
 # so its unpatched node-tar dependency never enters the runtime image.
@@ -63,6 +85,11 @@ ARG AGY_RELEASE=1.5.28-5974023193100288
 ARG AGY_SHA512_AMD64=011437903a2f6ecd91e7ad84730a8601429ae143efdbd3ffe1878147674bd5d083a692d6af5324dd85bb81806d7e78deacf0b97b2cb24e5a75711699597ebc11
 ARG AGY_SHA512_ARM64=1e38c0ebd06af60180a5966bbae154679b96dd1532cb90e2ca812ca4b8f0ade8cee7d2fc81a8038424beadd3f557bfdc9b7f69db9ba9fe62806b169326f98d16
 ARG HARNESS2_COMMIT=6868817518876de8fd170c6a8354daca273b6191
+ARG SKILL_SCANNER_VERSION=2.3.3
+ARG SKILL_SCANNER_SHA256_AMD64=b4941d549e0dcbebdce5d5913a785aac356f9a1de3004207a19409c3fe1b5db0
+ARG SKILL_SCANNER_SHA256_ARM64=0ce3aaf89e31684feadb6f87322565ab7476b80ea29f4ba5bf9bca06ab6049b8
+ARG GARAK_VERSION=0.18.0
+ARG GARAK_SHA256=011e97f1c4d07a64c4313cadf48b07ee41e6b17d35ebb2f88cb9546366d4c762
 
 ARG DEBIAN_FRONTEND=noninteractive
 
@@ -135,11 +162,49 @@ RUN cd /opt/agents && \
     /usr/local/bin/corepack enable --install-directory /usr/local/bin && \
     /usr/local/bin/corepack enable --install-directory /usr/local/bin npm
 
-# 5. uv (from the pinned image above) + Google Harness2 at a pinned commit
+# 5. uv (from the pinned image above) + Google Harness2 + security scanners
+#    (cisco-ai-skill-scanner for offline per-harness skill auditing, and NVIDIA
+#    garak for local LLM red-teaming), all checksum-verified before install.
 COPY --from=uv /uv /uvx /usr/local/bin/
-RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
-    uv tool install "git+https://github.com/google-research/harness2.git@${HARNESS2_COMMIT}" && \
-    rm -rf /root/.cache/uv
+COPY --from=cel-builder /out/ /tmp/cel-out/
+RUN set -eu; \
+    export UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin; \
+    uv tool install "git+https://github.com/google-research/harness2.git@${HARNESS2_COMMIT}"; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) whl_arch="manylinux_2_17_x86_64";  ss_sum="$SKILL_SCANNER_SHA256_AMD64" ;; \
+      arm64) whl_arch="manylinux_2_17_aarch64"; ss_sum="$SKILL_SCANNER_SHA256_ARM64" ;; \
+      *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    python3 -c 'import json, sys, urllib.request; \
+ss_ver, whl_arch, gk_ver = sys.argv[1], sys.argv[2], sys.argv[3]; \
+ss = json.loads(urllib.request.urlopen(f"https://pypi.org/pypi/cisco-ai-skill-scanner/{ss_ver}/json", timeout=30).read()); \
+ss_url = next(u["url"] for u in ss["urls"] if u["filename"].endswith(f"{whl_arch}.whl")); \
+urllib.request.urlretrieve(ss_url, "/tmp/skill_scanner.whl"); \
+open("/tmp/ss_name", "w").write(ss_url.rsplit("/", 1)[-1]); \
+gk = json.loads(urllib.request.urlopen(f"https://pypi.org/pypi/garak/{gk_ver}/json", timeout=30).read()); \
+gk_url = next(u["url"] for u in gk["urls"] if u["filename"].endswith("-py3-none-any.whl")); \
+urllib.request.urlretrieve(gk_url, "/tmp/garak.whl"); \
+open("/tmp/gk_name", "w").write(gk_url.rsplit("/", 1)[-1])' "$SKILL_SCANNER_VERSION" "$whl_arch" "$GARAK_VERSION"; \
+    ss_file="/tmp/$(cat /tmp/ss_name)"; mv /tmp/skill_scanner.whl "$ss_file"; \
+    gk_file="/tmp/$(cat /tmp/gk_name)"; mv /tmp/garak.whl "$gk_file"; \
+    echo "$ss_sum  $ss_file" | sha256sum -c -; \
+    echo "$GARAK_SHA256  $gk_file" | sha256sum -c -; \
+    uv tool install "$ss_file"; \
+    cel_dir="/opt/uv-tools/cisco-ai-skill-scanner/lib/python3.13/site-packages/skill_scanner/core/cel/_bin"; \
+    install -m 755 "/tmp/cel-out/skill-scanner-cel-go-linux-${arch}" "$cel_dir/skill-scanner-cel-go-linux-${arch}"; \
+    install -m 644 /tmp/cel-out/manifest.json "$cel_dir/manifest.json"; \
+    sed -i '/[sp]k_test_/d' /opt/uv-tools/cisco-ai-skill-scanner/lib/python3.13/site-packages/skill_scanner/data/*_policy.yaml; \
+    uv tool install --torch-backend cpu \
+      --with "litellm>=1.100.4,<2,!=1.101.0,!=1.101.1,!=1.101.2,!=1.102.0,!=1.102.1,!=1.103.0,!=1.107.0" \
+      --with "click>=8.3.3" \
+      --with "urllib3>=2.8.0" \
+      --with "pyjwt>=2.15.0" \
+      --with "httplib2>=0.32.0" \
+      --with "pyasn1>=0.6.5" \
+      "$gk_file"; \
+    uv pip uninstall --python /opt/uv-tools/garak/bin/python pip; \
+    rm -rf "$ss_file" "$gk_file" /tmp/ss_name /tmp/gk_name /tmp/cel-out /tmp/uv-* /root/.cache/uv
 
 # 6. Google Antigravity CLI (agy), pinned release, checksum-verified
 RUN set -eu; \
@@ -155,8 +220,10 @@ RUN set -eu; \
     install -m 755 /tmp/antigravity /usr/local/bin/agy; \
     rm -f /tmp/agy.tar.gz /tmp/antigravity
 
-# 7. Entrypoint that points agents at a LiteLLM/compatible gateway when HARNESS_LLM_URL is set
+# 7. Entrypoint that points agents at a LiteLLM/compatible gateway when HARNESS_LLM_URL is set,
+#    plus per-harness offline skill scanner driver
 COPY --chmod=755 harness-entry.sh /usr/local/bin/harness-entry
+COPY --chmod=755 harness-skill-scan.sh /usr/local/bin/harness-skill-scan
 
 # 8. Strip all setuid/setgid bits across the filesystem
 RUN find / -xdev -perm /6000 -type f -exec chmod a-s {} +

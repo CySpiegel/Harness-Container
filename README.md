@@ -12,6 +12,7 @@ A container image with several AI coding agents ready to run against your local 
 | `agy`      | Google Antigravity CLI |
 
 The image also includes:
+- **Security & red-teaming:** `skill-scanner` (`harness-scan` for offline per-harness skill, command and MCP security auditing) and [NVIDIA Garak](https://github.com/NVIDIA/garak) (`garak` for local/cloud LLM vulnerability red-teaming)
 - **Version control and forges:** `git`, `gh` (GitHub CLI), `glab` (GitLab CLI), `openssh-client`
 - **Search and files:** `ripgrep`, `fd`, `jq`, `tree`, `file`, `less`
 - **Build:** `build-essential` (gcc, g++, make), Node.js 26 LTS with `npm`/`pnpm`/`yarn` via Corepack, Python 3 with `uv`
@@ -162,6 +163,34 @@ Things to know:
 
 If LiteLLM runs on the **same machine** as the containers, set `HARNESS_HOST_ACCESS=1` and use `http://host.containers.internal:4000`. LiteLLM must listen on your network address (not only `127.0.0.1`).
 
+## Skill security scanning & LLM red-teaming
+
+Two open-source security tools run locally inside the container — no data is sent to NVIDIA, Cisco, or any third party.
+
+### Per-harness skill & MCP scanning (`harness-scan`)
+
+`harness-scan` mounts a harness's isolated home (`~/.harness/<agent>/home`) read-only with `--network=none` (completely offline), audits all installed `SKILL.md` packages (YARA signatures, prompt-injection rules, AST/behavioral dataflow analysis on bundled Python/bash/JS scripts, and trigger checks), checks custom command markdown files, and summarizes configured MCP servers:
+
+```bash
+harness-scan claude                         # scan skills/commands/MCP installed in Claude Code
+harness-scan codex ~/projects/my-app        # scan Codex skills + project-level skills in my-app
+harness-scan all                            # scan every harness (claude, codex, opencode, pi, harness2, agy)
+harness-scan claude --format markdown --detailed
+harness-scan claude --fail-on-severity high # exit non-zero on high/critical findings
+harness-scan claude --use-llm               # optional semantic pass via your LiteLLM gateway or API key
+```
+
+### Local LLM vulnerability red-teaming (`garak`)
+
+[NVIDIA Garak](https://github.com/NVIDIA/garak) (`garak`, or `<prefix>garak` if you configured a command prefix) runs inside the isolated container with CPU PyTorch and reports saved under `~/.harness/garak/home`:
+
+```bash
+garak --list_probes
+# Red-team a local LiteLLM / OpenAI-compatible model on your LAN:
+HARNESS_LLM_URL=http://192.168.1.50:4000 HARNESS_LLM_MODEL=qwen3-coder \
+  garak --model_type openai --model_name qwen3-coder --probes promptinject
+```
+
 ## Security model
 
 The container is meant to let agents work on a project without access to the rest of your machine.
@@ -220,6 +249,8 @@ You can also run `python3 .github/scripts/update-versions.py` locally at any tim
 | `gh` | `GH_VERSION` | `GH_SHA256_*`, from `gh_<VERSION>_checksums.txt` on the [release page](https://github.com/cli/cli/releases) |
 | `glab` | `GLAB_VERSION` | `GLAB_SHA256_*`, from `checksums.txt` on the [release page](https://gitlab.com/gitlab-org/cli/-/releases) |
 | `agy` | `AGY_RELEASE` | `AGY_SHA512_*`, from `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json` (and `linux_arm64.json`) |
+| `skill-scanner` | `SKILL_SCANNER_VERSION` | `SKILL_SCANNER_SHA256_*` and `SKILL_SCANNER_SDIST_SHA256`, from `https://pypi.org/pypi/cisco-ai-skill-scanner/<VERSION>/json` |
+| `garak` | `GARAK_VERSION` | `GARAK_SHA256`, from `https://pypi.org/pypi/garak/<VERSION>/json` |
 | Harness2 | `HARNESS2_COMMIT` | none (git commit hash) |
 
 To add or update an npm agent by hand: edit `agents/package.json`, then run `npm install --package-lock-only --ignore-scripts` in `agents/`. Install scripts are only allowed for packages listed under `allowScripts`.

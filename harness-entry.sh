@@ -99,6 +99,23 @@ case "$cmd" in
     exec pi --model "litellm/$model" "$@"
     ;;
 
+  skill-scanner|harness-skill-scan)
+    export OPENAI_API_KEY="$key"
+    export OPENAI_API_BASE="$url/v1"
+    export OPENAI_BASE_URL="$url/v1"
+    export SKILL_SCANNER_LLM_API_KEY="$key"
+    export SKILL_SCANNER_LLM_BASE_URL="$url/v1"
+    export SKILL_SCANNER_LLM_MODEL="openai/$model"
+    exec "$cmd" "$@"
+    ;;
+
+  garak)
+    export OPENAI_API_KEY="$key"
+    export OPENAI_API_BASE="$url/v1"
+    export OPENAICOMPATIBLE_API_KEY="$key"
+    exec garak "$@"
+    ;;
+
   agy|harness2)
     echo "harness: $cmd does not support custom gateways; ignoring HARNESS_LLM_URL." >&2
     exec "$cmd" "$@"

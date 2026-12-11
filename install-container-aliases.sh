@@ -596,6 +596,7 @@ _run_ai_agent() {
       codex)        keys=(OPENAI_API_KEY) ;;
       opencode|pi)  keys=(ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY) ;;
       harness2|agy) keys=(GEMINI_API_KEY GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION) ;;
+      garak)        keys=(OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY OPENAICOMPATIBLE_API_KEY) ;;
     esac
   fi
   if [ "$git_tokens" = "1" ]; then
@@ -744,6 +745,7 @@ _run_ai_agent() {
 _harness_mask_args() {
   [ -n "${ZSH_VERSION:-}" ] && emulate -L ksh
   local target_dir="$1"
+  local dest_root="${2:-/workspace}"
   _HARNESS_MASK_ARGS=()
   local patterns="${HARNESS_MASK-$_HARNESS_MASK_DEFAULT}"
   [ "$patterns" = "none" ] && patterns=""
@@ -765,9 +767,9 @@ _harness_mask_args() {
       *:*|*,*) skipped+=("$rel"); continue ;;
     esac
     if [ -d "$path" ]; then
-      _HARNESS_MASK_ARGS+=(--mount "type=tmpfs,destination=/workspace/$rel,tmpfs-size=1m")
+      _HARNESS_MASK_ARGS+=(--mount "type=tmpfs,destination=${dest_root}/$rel,tmpfs-size=1m")
     else
-      _HARNESS_MASK_ARGS+=(-v "/dev/null:/workspace/$rel:ro")
+      _HARNESS_MASK_ARGS+=(-v "/dev/null:${dest_root}/$rel:ro")
     fi
     hidden+=("$rel")
   done < <(find "$target_dir" -maxdepth "${HARNESS_MASK_DEPTH:-6}" \
@@ -817,11 +819,158 @@ harness-update() {
     echo "harness: note: local build 'harness-container:local' is present and takes precedence until removed ('$_HARNESS_RUNTIME rmi harness-container:local')." >&2
   fi
 }
+
+# Scan installed skills, custom commands, and MCP configs for one harness or all harnesses.
+# Runs 100% offline (--network=none) with read-only mounts by default.
+harness-scan() {
+  [ -n "${ZSH_VERSION:-}" ] && emulate -L ksh
+  local target="${1:-all}"
+  case "$target" in
+    -h|--help)
+      cat <<'SCANHELP'
+Usage: harness-scan [claude|codex|opencode|pi|harness2|agy|all] [project-dir] [skill-scanner options...]
+
+Launches the container offline (--network=none) with read-only mounts, scans all
+installed skills (SKILL.md), custom commands, and MCP configs for the selected
+harness (or every harness), and prints a security report.
+
+Examples:
+  harness-scan claude
+  harness-scan codex ~/projects/my-app
+  harness-scan all
+  harness-scan claude --format markdown --detailed
+  harness-scan claude --fail-on-severity high
+  harness-scan claude --use-llm          # uses LiteLLM gateway or vendor API key
+SCANHELP
+      return 0
+      ;;
+    claude|codex|opencode|pi|harness2|agy|all)
+      [ "$#" -gt 0 ] && shift
+      ;;
+    *)
+      echo "harness-scan: unknown harness '$target' (expected: claude, codex, opencode, pi, harness2, agy, or all)." >&2
+      return 2
+      ;;
+  esac
+
+  local project_dir=""
+  if [ -n "${1:-}" ] && [ -d "$1" ]; then
+    project_dir="$(cd "$1" && pwd -P)"
+    shift
+    if [ "$project_dir" = "$HOME" ] || [ "$project_dir" = "/" ]; then
+      echo "harness-scan: refusing to mount $project_dir as a project workspace." >&2
+      return 1
+    fi
+  fi
+
+  local agents=()
+  if [ "$target" = "all" ]; then
+    agents=(claude codex opencode pi harness2 agy)
+  else
+    agents=("$target")
+  fi
+
+  local needs_net=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --use-llm|--use-osv|--use-virustotal|--use-aidefense) needs_net=1 ;;
+    esac
+  done
+
+  local image
+  image="$(_harness_resolve_image)"
+
+  local host_os
+  host_os="$(uname -s)"
+  local tty_flags=(-i)
+  if [ -t 0 ] && [ -t 1 ]; then tty_flags=(-it); fi
+
+  local overall_rc=0 agent
+  for agent in "${agents[@]}"; do
+    local args=() envs=()
+    if [ "$_HARNESS_RUNTIME" = "podman" ]; then
+      args+=(--userns=keep-id:uid=1000,gid=1000)
+    elif [ "$host_os" != "Darwin" ]; then
+      args+=(--user "$(id -u):$(id -g)" -e HOME=/home/node)
+    fi
+
+    if [ "$needs_net" -eq 0 ]; then
+      args+=(--network=none)
+    else
+      local net_mode="${HARNESS_NETWORK-$_HARNESS_DEFAULT_NETWORK}"
+      local host_access="${HARNESS_HOST_ACCESS:-0}"
+      case "$net_mode" in
+        ""|default|Default|DEFAULT)
+          if [ "$_HARNESS_RUNTIME" = "podman" ] && [ "$host_access" != "1" ]; then
+            args+=(--network pasta:--map-guest-addr,none)
+          elif [ "$_HARNESS_RUNTIME" = "docker" ] && [ "$host_access" = "1" ]; then
+            args+=(--add-host=host.containers.internal:host-gateway)
+          fi
+          ;;
+        none|None|NONE|offline|Offline) args+=(--network=none) ;;
+        *)
+          args+=(--network "$net_mode")
+          if [ "$_HARNESS_RUNTIME" = "docker" ] && [ "$host_access" = "1" ]; then
+            args+=(--add-host=host.containers.internal:host-gateway)
+          fi
+          ;;
+      esac
+
+      local llm_url="${HARNESS_LLM_URL-$_HARNESS_DEFAULT_LLM_URL}"
+      local llm_model="${HARNESS_LLM_MODEL-$_HARNESS_DEFAULT_LLM_MODEL}"
+      case "$llm_url" in ""|none|None|NONE|off) llm_url="" ;; esac
+      local keys=()
+      if [ -n "$llm_url" ]; then
+        envs+=("HARNESS_LLM_URL=$llm_url")
+        args+=(-e HARNESS_LLM_URL)
+        [ -n "$llm_model" ] && { envs+=("HARNESS_LLM_MODEL=$llm_model"); args+=(-e HARNESS_LLM_MODEL); }
+        keys=(HARNESS_LLM_KEY)
+      else
+        keys=(ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY VIRUSTOTAL_API_KEY AI_DEFENSE_API_KEY)
+      fi
+      local name val
+      for name in "${keys[@]}"; do
+        val="$(_harness_getvar "$name" || true)"
+        if [ -n "$val" ]; then
+          envs+=("$name=$val")
+          args+=(-e "$name")
+        fi
+      done
+    fi
+
+    local agent_home="$HOME/.harness/$agent/home"
+    if [ -d "$agent_home" ]; then
+      args+=(-v "$agent_home:/scan/agent-home:ro,z")
+    fi
+
+    if [ -n "$project_dir" ]; then
+      args+=(-v "$project_dir:/scan/workspace:ro,z")
+      _harness_mask_args "$project_dir" "/scan/workspace"
+      args+=("${_HARNESS_MASK_ARGS[@]}")
+      # Only scan project workspace once when target=all
+      project_dir=""
+    fi
+
+    env "${envs[@]}" "$_HARNESS_RUNTIME" run "${tty_flags[@]}" --rm \
+      --cap-drop=ALL \
+      --security-opt=no-new-privileges \
+      --ipc=private \
+      --hostname harness \
+      "${args[@]}" \
+      "$image" harness-skill-scan "$agent" "$@" || overall_rc=$?
+  done
+
+  return "$overall_rc"
+}
 CORE
 
   for agent in "${SELECTED_AGENTS[@]}"; do
     printf '%s%s() { _run_ai_agent %s "$@"; }\n' "$PREFIX" "$agent" "$agent"
   done
+  printf '%sgarak() { _run_ai_agent garak "$@"; }\n' "$PREFIX"
+  if [ -n "$PREFIX" ]; then
+    printf '%sharness-scan() { harness-scan "$@"; }\n' "$PREFIX"
+  fi
   echo "$END_MARK"
 } >> "$TMP_RC"
 mv "$TMP_RC" "$TARGET_RC"
@@ -833,5 +982,5 @@ done
 
 echo
 echo "Installed harness-container functions (${RUNTIME} backend) into ${TARGET_RC}:"
-echo "  Commands: ${INSTALLED_CMDS[*]} (plus harness-update)"
+echo "  Commands: ${INSTALLED_CMDS[*]} ${PREFIX}garak (plus harness-scan and harness-update)"
 echo "Run 'source ${TARGET_RC}' or open a new terminal to use them."
