@@ -14,7 +14,7 @@ A container image with several AI coding agents ready to run against your local 
 The image also includes:
 - **Version control and forges:** `git`, `gh` (GitHub CLI), `glab` (GitLab CLI), `openssh-client`
 - **Search and files:** `ripgrep`, `fd`, `jq`, `tree`, `file`, `less`
-- **Build:** `build-essential` (gcc, g++, make), Node.js with `pnpm`/`yarn` via corepack, Python 3 with `uv`
+- **Build:** `build-essential` (gcc, g++, make), Node.js 26 LTS with `npm`/`pnpm`/`yarn` via Corepack, Python 3 with `uv`
 - **Process handling:** `tini`
 
 Image: [`docker.io/cyspiegel/harness-container`](https://hub.docker.com/r/cyspiegel/harness-container)
@@ -22,20 +22,28 @@ Source: [github.com/CySpiegel/Harness-Container](https://github.com/CySpiegel/Ha
 
 ## Quick start
 
-Requires [Podman](https://podman.io/) (rootless) and bash.
+Requires [Podman](https://podman.io/) (rootless recommended) or [Docker](https://www.docker.com/), and `bash` or `zsh`.
 
 ```bash
 git clone https://github.com/CySpiegel/Harness-Container.git
 cd Harness-Container
 ./install-container-aliases.sh
-source ~/.bashrc
+source ~/.bashrc   # or ~/.zshrc
 ```
 
-The installer adds shell functions to `~/.bashrc`. The first time you run one, Podman downloads the image from Docker Hub.
+The installer walks through a quick interactive setup (press Enter at any prompt to keep the default, or pass `-y` / `--defaults` for a non-interactive install):
+
+1. **Container backend:** auto-detects Podman or Docker, and asks which to use if both are installed (`--podman` / `--docker`).
+2. **Shell config file:** auto-detects `~/.bashrc` or `~/.zshrc` from `$SHELL` (`--rc <path>`).
+3. **Image source:** pull from Docker Hub on first run, pull immediately (`--pull`), or build `harness-container:local` right away (`--build`). Whenever `harness-container:local` exists, the aliases use it automatically.
+4. **Agent selection:** install all 6 agent commands or pick a subset (`--agents "claude codex"`).
+5. **Command prefix (keep native installs alongside container installs):** optionally add any prefix to the installed commands (`--prefix <prefix>`), for example `container_` (`container_claude`, `container_codex`, ...) or `container` (`containerclaude`, `containercodex`, ...), leaving host-installed agents untouched.
+6. **Import existing logins:** if `~/.claude`, `~/.codex`, `~/.pi`, or `~/.gemini` exist on the host, optionally copy them once into isolated `~/.harness/<agent>/home` directories.
+7. **Default settings:** optionally set default memory/CPU limits, SSH/Git token forwarding, or a default LiteLLM gateway.
 
 ## Usage
 
-Run an agent in the current directory:
+Run an agent in the current directory (using `claude`, or `<prefix>claude` if you chose a prefix during install):
 
 ```bash
 cd ~/projects/my-app
@@ -60,7 +68,7 @@ Any further arguments go to the agent, for example `claude --version`.
 
 Nothing else from your home directory is visible. Each agent gets its own home under `~/.harness/`, separate from the `~/.claude`, `~/.codex`, etc. used by agents you run directly on the host, so the agents can't change each other's settings or yours. Logins persist between runs.
 
-Files the agent creates are owned by your user on the host (the container runs with `--userns=keep-id`).
+Files the agent creates are owned by your user on the host (`--userns=keep-id` on Podman, `--user $(id -u):$(id -g)` on Docker).
 
 The aliases refuse to run with your home directory or `/` as the workspace.
 
@@ -77,11 +85,11 @@ Each agent only receives the keys it uses, if they are set in your shell:
 
 ### Options
 
-Set these in your shell (or before a single command, e.g. `HARNESS_SSH=1 claude`):
+Set these in your shell (or before a single command, e.g. `HARNESS_SSH=1 claude`) to override your installed defaults:
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `HARNESS_SSH=1` | off | Forward your SSH agent so `git` over SSH works. The agent can then use every key loaded in your agent. |
+| `HARNESS_SSH=1` | off | Forward your SSH agent so `git` over SSH works (`0` disables a saved default). The agent can then use every key loaded in your agent. |
 | `HARNESS_GIT_TOKENS=1` | off | Pass `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `GITLAB_HOST` for `gh` / `glab`. Use tokens scoped to the repos you need. |
 | `HARNESS_ENV` | empty | Extra variable names to pass, space-separated, e.g. `HARNESS_ENV="DEEPSEEK_API_KEY"` |
 | `HARNESS_MEMORY` | `8g` | Memory limit; `0` for none |
@@ -90,11 +98,11 @@ Set these in your shell (or before a single command, e.g. `HARNESS_SSH=1 claude`
 | `HARNESS_MASK` | common secret files | Name patterns of files and folders to hide from the agent (see below); `none` hides nothing |
 | `HARNESS_MASK_EXTRA` | empty | Extra patterns to hide on top of the defaults, e.g. `"secrets.yaml *.sqlite"` |
 | `HARNESS_HOST_ACCESS=1` | off | Let the container reach services running on this machine. Other machines on your network are reachable either way. |
-| `HARNESS_IMAGE` | published image | Image to run |
+| `HARNESS_IMAGE` | local build if present, else published image | Image to run |
 
 ### Hidden secret files
 
-Before each run, files in the project matching these names are replaced with an empty, read-only file inside the container (folders with an empty folder). Your real files are untouched:
+Before each run, files in the project matching these names are replaced with an empty, read-only file inside the container (folders with an empty tmpfs). Your real files are untouched:
 
 `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.pgpass`, `credentials.json`, `service-account*.json`, `*.tfvars`, `*.tfstate`, `*.tfstate.backup`, and the folders `.aws`, `.ssh`, `.gnupg`, `.docker`, `.kube`.
 
@@ -106,17 +114,18 @@ Limits: secrets committed to git history are still readable through `.git`, and 
 
 ### Moving existing logins into the container
 
-Container agents don't use your host `~/.claude`, `~/.codex`, etc. Either log in again inside the container, or copy your existing config once (a copy, so the container can't modify the original):
+`./install-container-aliases.sh` offers to copy existing host configs automatically. You can also log in inside the container or copy them by hand once (a copy, so the container can't modify the original):
 
 ```bash
 mkdir -p ~/.harness/claude/home && cp -a ~/.claude ~/.claude.json ~/.harness/claude/home/
 mkdir -p ~/.harness/codex/home  && cp -a ~/.codex ~/.harness/codex/home/
+mkdir -p ~/.harness/pi/home     && cp -a ~/.pi ~/.harness/pi/home/
 mkdir -p ~/.harness/agy/home    && cp -a ~/.gemini ~/.harness/agy/home/   # then: agy plugin import gemini
 ```
 
 ## Using a LiteLLM gateway (local or self-hosted models)
 
-Instead of each vendor's cloud, the agents can use a [LiteLLM](https://docs.litellm.ai/) proxy, which can front local model servers (Ollama, vLLM, llama.cpp, LM Studio) and cloud providers behind one address.
+Instead of each vendor's cloud, the agents can use a [LiteLLM](https://docs.litellm.ai/) proxy, which can front local model servers (Ollama, vLLM, llama.cpp, LM Studio) and cloud providers behind one address. You can set a default gateway during `./install-container-aliases.sh` or export these variables:
 
 ```bash
 export HARNESS_LLM_URL=http://192.168.1.50:4000   # your LiteLLM address
@@ -125,7 +134,7 @@ export HARNESS_LLM_KEY=sk-...                      # LiteLLM master or virtual k
 claude
 ```
 
-Optional: `HARNESS_LLM_SMALL_MODEL` sets a faster model for background tasks (Claude Code uses it for things like titles and summaries).
+Optional: `HARNESS_LLM_SMALL_MODEL` sets a faster model for background tasks (Claude Code uses it for things like titles and summaries). Set `HARNESS_LLM_URL=""` on a command to bypass a saved default gateway for a single run.
 
 When `HARNESS_LLM_URL` is set, no vendor API keys are passed to the container, and each agent is configured automatically:
 
@@ -154,13 +163,13 @@ If LiteLLM runs on the **same machine** as the containers, set `HARNESS_HOST_ACC
 The container is meant to let agents work on a project without access to the rest of your machine.
 
 **What it protects:**
-- Rootless Podman, a non-root user inside the container, no `sudo`, all Linux capabilities dropped and `no-new-privileges` set.
+- Built directly on `debian:trixie-slim` with a non-root user (`node`), no `sudo`, all `setuid`/`setgid` bits stripped from the filesystem, all Linux capabilities dropped (`--cap-drop=ALL`) and `no-new-privileges` set. Rootless Podman is recommended where available.
 - Only the project directory, the agent's own home under `~/.harness/` and a read-only `~/.gitconfig` are mounted.
 - Each agent gets only its own API keys. SSH keys and GitHub/GitLab tokens are not shared unless you opt in.
 - Common secret files in the project (`.env`, private keys, cloud credentials) are hidden from the agent.
 - Agent logins under `~/.harness` are only readable by your user.
 - Memory and process limits stop a runaway agent from overloading the host.
-- Services running on this machine can't be reached from the container unless you set `HARNESS_HOST_ACCESS=1`.
+- Services running on this machine are isolated by default (`pasta --map-guest-addr,none` on Podman, bridge isolation without host-gateway mapping on Docker) unless you set `HARNESS_HOST_ACCESS=1`.
 
 **What it does not protect against:**
 - **Files in the project that run on your host later.** The agent can edit anything in the project, including `.git/hooks`, `.git/config` (`core.hooksPath`, `core.fsmonitor`), `.envrc`, `.vscode/tasks.json`, `Makefile` and package scripts. Any of these can run code when you use the project outside the container. The aliases warn you if `.git/hooks` or `.git/config` changed during a run; review other changes before running them on the host.
@@ -168,17 +177,17 @@ The container is meant to let agents work on a project without access to the res
 - **Whatever you opt into.** With `HARNESS_SSH=1` or `HARNESS_GIT_TOKENS=1` the agent can act as you on every server or repo those credentials reach.
 - **The agents themselves.** You're trusting each agent's vendor and their dependencies.
 
-**Supply chain:** every input to the image is pinned to an exact version and verified: base images by digest, npm agents by `agents/package-lock.json` integrity hashes, `glab` and `agy` by SHA-256/SHA-512 checksums, Harness2 by git commit, GitHub Actions by commit SHA. Updates arrive as Dependabot pull requests that build and scan before you merge. Every build is scanned with [Grype](https://github.com/anchore/grype) and [Trivy](https://github.com/aquasecurity/trivy) before anything is published. Both scanners fail the build on high or critical vulnerabilities that have a fix available, and Trivy also fails it on any secret found in the image. Known findings that can't be fixed yet are listed once, in `.trivyignore.yaml`, each with a reason, the file it applies to and an expiry date, after which the build fails again until someone reviews it. Trivy reads the file directly; the workflow converts it into Grype's ignore rules (`.github/scripts/grype-ignore.py`). The file is written as JSON (which Trivy accepts as YAML) so it can be converted without extra tools; dates must be full timestamps like `2027-02-05T00:00:00Z`. Trivy runs from its official image pinned by digest (`.github/trivy/Dockerfile`), against a saved copy of the image, with no access to Docker or credentials. Each published image carries provenance and an SBOM (`docker buildx imagetools inspect cyspiegel/harness-container:latest --format '{{ json .SBOM }}'`).
+**Supply chain:** every input to the image is pinned to an exact version and verified: base images (`debian:trixie-slim`, `uv`) by multi-arch digest, Node.js 26 LTS, `gh`, `glab` and `agy` by official SHA-256/SHA-512 checksums, npm agents by `agents/package-lock.json` integrity hashes (built in an isolated builder stage so bundled `npm` is never copied into the runtime image; `npm`, `pnpm` and `yarn` run via Corepack shims), Harness2 by git commit, and GitHub Actions by commit SHA. Updates arrive as Dependabot pull requests that build and scan before you merge. Every build is scanned with [Grype](https://github.com/anchore/grype) and [Trivy](https://github.com/aquasecurity/trivy) before anything is published. Both scanners fail the build on high or critical vulnerabilities that have a fix available, and Trivy also fails it on any secret found in the image. Known findings that can't be fixed yet (currently none) are listed once in `.trivyignore.yaml`, each with a reason, the file it applies to and an expiry date, after which the build fails again until someone reviews it. Trivy reads the file directly; the workflow converts it into Grype's ignore rules (`.github/scripts/grype-ignore.py`). Trivy runs from its official image pinned by digest (`.github/trivy/Dockerfile`), against a saved copy of the image, with no access to Docker or credentials. Each published image carries provenance and an SBOM (`docker buildx imagetools inspect cyspiegel/harness-container:latest --format '{{ json .SBOM }}'`).
 
 ## Updating
 
-New agent versions are released when you merge a Dependabot pull request; the image is also rebuilt weekly to pick up Debian security updates. To get the newest image:
+New agent versions are released when you merge a Dependabot pull request; the image is also rebuilt weekly to pick up Debian security updates. To get the newest published image:
 
 ```bash
 harness-update
 ```
 
-To pick up changes to the aliases themselves, pull this repo and run `./install-container-aliases.sh` again. It replaces the previous install instead of adding a duplicate.
+To pick up changes to the aliases or reconfigure your prefix, backend or defaults, pull this repo and run `./install-container-aliases.sh` again. It replaces the previous block instead of adding a duplicate.
 
 ## Image tags
 
@@ -199,7 +208,8 @@ The rest are `ARG`s at the top of the `Containerfile`, updated by hand:
 
 | Tool | Version `ARG` | Checksum to update |
 |------|---------------|--------------------|
-| `gh` | `GH_VERSION` | none (Debian package signed by GitHub) |
+| Node.js | `NODE_VERSION` | `NODE_SHA256_*`, from `https://nodejs.org/dist/v<VERSION>/SHASUMS256.txt` |
+| `gh` | `GH_VERSION` | `GH_SHA256_*`, from `gh_<VERSION>_checksums.txt` on the [release page](https://github.com/cli/cli/releases) |
 | `glab` | `GLAB_VERSION` | `GLAB_SHA256_*`, from `checksums.txt` on the [release page](https://gitlab.com/gitlab-org/cli/-/releases) |
 | `agy` | `AGY_RELEASE` | `AGY_SHA512_*`, from `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json` (and `linux_arm64.json`) |
 | Harness2 | `HARNESS2_COMMIT` | none (git commit hash) |
@@ -209,20 +219,20 @@ To add or update an npm agent by hand: edit `agents/package.json`, then run `npm
 ## Building locally
 
 ```bash
-./build.sh                              # builds localhost/ai-agents
-export HARNESS_IMAGE=localhost/ai-agents  # make the aliases use it
+./build.sh   # auto-detects Podman or Docker and builds harness-container:local
 ```
 
-Unset `HARNESS_IMAGE` to go back to the published image.
+Installed aliases automatically prefer `harness-container:local` whenever it exists in your selected runtime. To switch back to the published Docker Hub image, remove the local tag (`podman rmi harness-container:local` or `docker rmi harness-container:local`) or set `HARNESS_IMAGE=docker.io/cyspiegel/harness-container:latest`.
 
 To scan a local build with the same Trivy version CI uses:
 
 ```bash
-podman save -o /tmp/ai-agents.tar localhost/ai-agents
-podman run --rm -v /tmp/ai-agents.tar:/scan/image.tar:ro,z \
-  "$(sed -n 's/^FROM //p' .github/trivy/Dockerfile)" \
-  image --input /scan/image.tar --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed
-# add -v "$PWD/.trivyignore.yaml:/scan/.trivyignore.yaml:ro,z" and --ignorefile /scan/.trivyignore.yaml to match CI
+podman save -o /tmp/harness-container.tar harness-container:local
+podman run --rm -v /tmp/harness-container.tar:/scan/image.tar:ro,z \
+  -v "$PWD/.trivyignore.yaml:/scan/.trivyignore.yaml:ro,z" \
+  "docker.io/$(sed -n 's/^FROM //p' .github/trivy/Dockerfile)" \
+  image --input /scan/image.tar --ignorefile /scan/.trivyignore.yaml \
+  --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed
 ```
 
 ## License
