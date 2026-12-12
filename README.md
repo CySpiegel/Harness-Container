@@ -99,8 +99,8 @@ Set these in your shell (or before a single command, e.g. `HARNESS_SSH=1 claude`
 | `HARNESS_SSH=1` | off | Forward your SSH agent so `git` over SSH works (`0` disables a saved default). The agent can then use every key loaded in your agent. |
 | `HARNESS_GIT_TOKENS=1` | off | Pass `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `GITLAB_HOST` for `gh` / `glab`. Use tokens scoped to the repos you need. |
 | `HARNESS_ENV` | empty | Extra variable names to pass, space-separated, e.g. `HARNESS_ENV="DEEPSEEK_API_KEY"` |
-| `HARNESS_MEMORY` | `8g` | Memory limit; `0` or `none` for unlimited |
-| `HARNESS_CPUS` | none | CPU limit, e.g. `4`; `none` for unlimited |
+| `HARNESS_MEMORY` | `8g` | Memory limit with unit, e.g. `8g`, `16g`, `4096m` (min `64m`); `0` or `none` for unlimited |
+| `HARNESS_CPUS` | none | Max CPU cores (`1` = 1 core, `0.5` = half a core, `4` = 4 cores; min `0.01`); `0` or `none` for unlimited |
 | `HARNESS_PIDS` | `4096` | Process limit |
 | `HARNESS_MASK` | common secret files | Name patterns of files and folders to hide from the agent (see below); `none` hides nothing |
 | `HARNESS_MASK_EXTRA` | empty | Extra patterns to hide on top of the defaults, e.g. `"secrets.yaml *.sqlite"` |

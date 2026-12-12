@@ -16,6 +16,7 @@ CLI_PREFIX_SET=0
 CLI_AGENTS=""
 CLI_IMAGE_ACTION=""
 CLI_MEMORY=""
+CLI_MEMORY_SET=0
 CLI_CPUS=""
 CLI_CPUS_SET=0
 CLI_NETWORK=""
@@ -37,8 +38,10 @@ Options:
                           or "container" -> containerclaude)
       --agents <list>     Comma- or space-separated subset of:
                           claude codex opencode pi harness2 agy hermes (default: all)
-      --memory <limit>    Default memory limit (default: 8g; 0 or none for unlimited)
-      --cpus <limit>      Default CPU limit (e.g. 4; none for unlimited)
+      --memory <limit>    Default memory limit with unit, e.g. 8g or 4096m
+                          (default: 8g; min: 64m; 0 or none for unlimited)
+      --cpus <limit>      Default CPU core limit, e.g. 1 = 1 core, 0.5 = half a core,
+                          4 = 4 cores (min: 0.01; 0 or none for unlimited)
       --network <mode>    Default network mode: default, none (offline), or a
                           Podman/Docker network name (e.g. mcp-net)
       --ssh               Forward SSH agent by default
@@ -65,7 +68,7 @@ while [ "$#" -gt 0 ]; do
       CLI_AGENTS="$2"; shift 2 ;;
     --memory)
       [ "$#" -ge 2 ] || { echo "Error: --memory requires a value." >&2; exit 1; }
-      CLI_MEMORY="$2"; shift 2 ;;
+      CLI_MEMORY="$2"; CLI_MEMORY_SET=1; shift 2 ;;
     --cpus)
       [ "$#" -ge 2 ] || { echo "Error: --cpus requires a value." >&2; exit 1; }
       CLI_CPUS="$2"; CLI_CPUS_SET=1; shift 2 ;;
@@ -132,24 +135,144 @@ parse_agents() {
 }
 
 normalize_memory() {
-  case "$1" in
-    ""|default) printf '%s' "8g"; return 0 ;;
-    0|none|None|NONE|unlimited|off) printf '%s' "0"; return 0 ;;
-    *[!0-9bBkKmMgG]*|[!0-9]*) return 1 ;;
-    *) printf '%s' "$1"; return 0 ;;
-  esac
+  local raw="$1" res status=0
+  res="$(LC_ALL=C _H_VAL="$raw" awk '
+    BEGIN {
+      raw = ENVIRON["_H_VAL"]
+      s = tolower(raw)
+      gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+      if (s == "" || s == "default") { print "8g"; exit 0 }
+      if (s == "0" || s == "none" || s == "unlimited" || s == "off") { print "0"; exit 0 }
+      if (s ~ /^([0-9]+(\.[0-9]+)?|\.[0-9]+)$/) {
+        val = s + 0
+        if (val == 0) { print "0"; exit 0 }
+        print "ERR:bare"
+        exit 1
+      }
+      if (s !~ /^([0-9]+(\.[0-9]+)?|\.[0-9]+)[ \t]*[a-z]+$/) {
+        print "ERR:format"
+        exit 1
+      }
+      num_str = s
+      sub(/[ \t]*[a-z]+$/, "", num_str)
+      unit = s
+      sub(/^([0-9]+(\.[0-9]+)?|\.[0-9]+)[ \t]*/, "", unit)
+      if (unit == "b" || unit == "byte" || unit == "bytes") mult = 1
+      else if (unit == "k" || unit == "kb" || unit == "ki" || unit == "kib") mult = 1024
+      else if (unit == "m" || unit == "mb" || unit == "mi" || unit == "mib") mult = 1048576
+      else if (unit == "g" || unit == "gb" || unit == "gi" || unit == "gib") mult = 1073741824
+      else if (unit == "t" || unit == "tb" || unit == "ti" || unit == "tib") mult = 1099511627776
+      else { print "ERR:format"; exit 1 }
+      val = num_str + 0
+      if (val == 0) { print "0"; exit 0 }
+      bytes = val * mult
+      if (bytes < 67108864) { print "ERR:low"; exit 1 }
+      is_int = (num_str ~ /^[0-9]+$/)
+      if (is_int && (unit == "g" || unit == "gb" || unit == "gi" || unit == "gib")) {
+        printf "%.0fg\n", val; exit 0
+      }
+      if (is_int && (unit == "m" || unit == "mb" || unit == "mi" || unit == "mib")) {
+        printf "%.0fm\n", val; exit 0
+      }
+      if (is_int && (unit == "t" || unit == "tb" || unit == "ti" || unit == "tib")) {
+        printf "%.0fg\n", val * 1024; exit 0
+      }
+      mib = int(bytes / 1048576 + 0.5)
+      if (mib % 1024 == 0) printf "%.0fg\n", mib / 1024
+      else printf "%.0fm\n", mib
+      exit 0
+    }
+  ')" || status=$?
+  if [ "$status" -ne 0 ]; then
+    case "$res" in
+      ERR:bare)
+        echo "Invalid memory limit '$raw': include a unit (e.g. 8g, 16g, or 4096m — bare numbers are treated as bytes by Podman/Docker), or 0/none for unlimited." >&2
+        ;;
+      ERR:low)
+        echo "Memory limit '$raw' is too low (minimum is 64m; 4g-8g is recommended, or 0/none for unlimited)." >&2
+        ;;
+      *)
+        echo "Invalid memory limit '$raw' (use e.g. 8g, 16g, 4096m, 1.5g, or 0/none for unlimited)." >&2
+        ;;
+    esac
+    return 1
+  fi
+  printf '%s' "$res"
 }
 
 normalize_cpus() {
-  case "$1" in
-    ""|0|none|None|NONE|unlimited|off) printf '%s' ""; return 0 ;;
-    *)
-      if [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-        printf '%s' "$1"
-        return 0
-      fi
-      return 1
-      ;;
+  local raw="$1" res status=0
+  res="$(LC_ALL=C _H_VAL="$raw" awk '
+    BEGIN {
+      raw = ENVIRON["_H_VAL"]
+      s = tolower(raw)
+      gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+      if (s == "" || s == "0" || s == "none" || s == "unlimited" || s == "off" || s == "default") {
+        exit 0
+      }
+      if (s !~ /^([0-9]+(\.[0-9]+)?|\.[0-9]+)$/) {
+        print "ERR:format"
+        exit 1
+      }
+      val = s + 0
+      if (val == 0) { exit 0 }
+      if (val < 0.01) { print "ERR:low"; exit 1 }
+      out = sprintf("%.4f", val)
+      sub(/0+$/, "", out)
+      sub(/\.$/, "", out)
+      print out
+      exit 0
+    }
+  ')" || status=$?
+  if [ "$status" -ne 0 ]; then
+    case "$res" in
+      ERR:low)
+        echo "CPU limit '$raw' is too low (minimum is 0.01; enter e.g. 4 or 1.5, or 0/none for unlimited)." >&2
+        ;;
+      *)
+        echo "Invalid CPU limit '$raw' (enter a positive number like 4 or 1.5, or 0/none for unlimited)." >&2
+        ;;
+    esac
+    return 1
+  fi
+  printf '%s' "$res"
+}
+
+host_cpu_count() {
+  nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || true
+}
+
+host_mem_gb() {
+  if [ -r /proc/meminfo ]; then
+    LC_ALL=C awk '/^MemTotal:/ { gb = int($2 / 1048576 + 0.5); if (gb > 0) print gb "g"; exit }' /proc/meminfo
+  elif command -v sysctl >/dev/null 2>&1; then
+    sysctl -n hw.memsize 2>/dev/null | LC_ALL=C awk '{ gb = int($1 / 1073741824 + 0.5); if (gb > 0) print gb "g" }'
+  fi
+}
+
+podman_has_cgroup_controller() {
+  local ctrl="$1"
+  [ "$RUNTIME" = "podman" ] || return 0
+  [ "$(uname -s)" = "Linux" ] || return 0
+  [ "$(id -u)" -ne 0 ] || return 0
+  [ -z "${CONTAINER_HOST:-}" ] || return 0
+  [ -f /sys/fs/cgroup/cgroup.controllers ] || return 0
+
+  local uid ctrl_file=""
+  uid="$(id -u)"
+  if [ -S "/run/user/${uid}/bus" ] && [ -r "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.controllers" ]; then
+    ctrl_file="/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.controllers"
+  elif [ -r /proc/self/cgroup ]; then
+    local rel
+    rel="$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)"
+    if [ -n "$rel" ] && [ -r "/sys/fs/cgroup${rel}/cgroup.controllers" ]; then
+      ctrl_file="/sys/fs/cgroup${rel}/cgroup.controllers"
+    fi
+  fi
+  [ -n "$ctrl_file" ] || return 0
+  case " $(cat "$ctrl_file" 2>/dev/null) " in
+    *" $ctrl "*) return 0 ;;
+    *) return 1 ;;
   esac
 }
 
@@ -386,11 +509,11 @@ DEF_LLM_URL=""
 DEF_LLM_MODEL=""
 DEF_LLM_SMALL=""
 
-if [ -n "$CLI_MEMORY" ]; then
-  DEF_MEMORY="$(normalize_memory "$CLI_MEMORY")" || { echo "Error: invalid --memory '$CLI_MEMORY'." >&2; exit 1; }
+if [ "$CLI_MEMORY_SET" -eq 1 ]; then
+  DEF_MEMORY="$(normalize_memory "$CLI_MEMORY")" || exit 1
 fi
 if [ "$CLI_CPUS_SET" -eq 1 ]; then
-  DEF_CPUS="$(normalize_cpus "$CLI_CPUS")" || { echo "Error: invalid --cpus '$CLI_CPUS'." >&2; exit 1; }
+  DEF_CPUS="$(normalize_cpus "$CLI_CPUS")" || exit 1
 fi
 if [ -n "$CLI_NETWORK" ]; then
   DEF_NETWORK="$(normalize_network "$CLI_NETWORK")" || { echo "Error: invalid --network '$CLI_NETWORK'." >&2; exit 1; }
@@ -402,34 +525,44 @@ if [ "$INTERACTIVE" -eq 1 ]; then
   read -r cust_ans
   case "$cust_ans" in
     y|Y|yes|YES)
+      _h_mem="$(host_mem_gb)"
+      _h_mem_note=""
+      [ -n "$_h_mem" ] && _h_mem_note="; this machine has ~${_h_mem} RAM"
+      echo "  Memory limit requires a unit suffix: 'g' (GB) or 'm' (MB), e.g. 8g, 16g, 4096m (min 64m${_h_mem_note}; 0/none = unlimited)."
       while true; do
-        printf "  Default memory limit [%s, or 0/none for unlimited]: " "$DEF_MEMORY"
+        mem_disp="$DEF_MEMORY"
+        [ "$mem_disp" = "0" ] && mem_disp="none"
+        printf "  Default memory limit [%s]: " "$mem_disp"
         read -r ans
         if [ -z "$ans" ]; then
           break
         elif parsed="$(normalize_memory "$ans")"; then
           DEF_MEMORY="$parsed"
           break
-        else
-          echo "  Invalid memory limit '$ans' (use e.g. 8g, 4096m, or 0/none for unlimited)."
         fi
       done
 
+      _h_cpus="$(host_cpu_count)"
+      _h_cpus_note=""
+      [ -n "$_h_cpus" ] && _h_cpus_note="; this machine has ${_h_cpus} cores"
+      echo "  CPU limit is max CPU cores (1 = 1 core, 0.5 = half a core, 4 = 4 cores${_h_cpus_note}; 0/none = unlimited)."
       while true; do
-        printf "  Default CPU limit [none, e.g. 4]: "
+        printf "  Default CPU limit [%s]: " "${DEF_CPUS:-none}"
         read -r ans
-        if parsed="$(normalize_cpus "$ans")"; then
+        if [ -z "$ans" ]; then
+          break
+        elif parsed="$(normalize_cpus "$ans")"; then
           DEF_CPUS="$parsed"
           break
-        else
-          echo "  Invalid CPU limit '$ans' (enter a number like 4 or 1.5, or press Enter / type none)."
         fi
       done
 
       while true; do
-        printf "  Default network mode [default, none for offline, or Podman/Docker network name for MCP]: "
+        printf "  Default network mode [%s; default, none for offline, or Podman/Docker network name for MCP]: " "${DEF_NETWORK:-default}"
         read -r ans
-        if parsed="$(normalize_network "$ans")"; then
+        if [ -z "$ans" ]; then
+          break
+        elif parsed="$(normalize_network "$ans")"; then
           DEF_NETWORK="$parsed"
           break
         else
@@ -461,6 +594,35 @@ if [ "$INTERACTIVE" -eq 1 ]; then
       fi
       ;;
   esac
+fi
+
+# Warn early if configured limits exceed host CPUs or lack rootless cgroup v2 delegation
+if [ -n "$DEF_CPUS" ]; then
+  _host_cpus="$(host_cpu_count)"
+  if [ -n "$_host_cpus" ] && LC_ALL=C awk -v c="$DEF_CPUS" -v h="$_host_cpus" 'BEGIN { exit !(c + 0 > h + 0) }'; then
+    echo "Warning: default CPU limit ($DEF_CPUS) exceeds available host CPUs ($_host_cpus); Docker rejects --cpus above host CPUs." >&2
+  fi
+fi
+
+if [ "$RUNTIME" = "podman" ] && [ "$(uname -s)" = "Linux" ] && [ "$(id -u)" -ne 0 ] && [ -z "${CONTAINER_HOST:-}" ]; then
+  if [ ! -f /sys/fs/cgroup/cgroup.controllers ] && { [ "$DEF_MEMORY" != "0" ] || [ -n "$DEF_CPUS" ]; }; then
+    echo "Warning: Linux cgroup v1 detected; rootless Podman ignores memory/CPU limits on cgroup v1." >&2
+  else
+    _missing_ctrls=()
+    if [ "$DEF_MEMORY" != "0" ] && ! podman_has_cgroup_controller memory; then
+      _missing_ctrls+=(memory)
+    fi
+    if [ -n "$DEF_CPUS" ] && ! podman_has_cgroup_controller cpu; then
+      _missing_ctrls+=(cpu)
+    fi
+    if [ "${#_missing_ctrls[@]}" -gt 0 ]; then
+      echo "Warning: rootless Podman cgroup v2 controller(s) not delegated to this user: ${_missing_ctrls[*]}." >&2
+      echo "  Resource limits for ${_missing_ctrls[*]} will be skipped at runtime until delegation is enabled:" >&2
+      printf '  %s\n' "sudo mkdir -p /etc/systemd/system/user@.service.d" >&2
+      printf '  %s\n' "printf '[Service]\\nDelegate=cpu cpuset io memory pids\\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf" >&2
+      printf '  %s\n' "sudo systemctl daemon-reload   # then log out and back in" >&2
+    fi
+  fi
 fi
 
 # Write block to target shell rc file
@@ -499,8 +661,8 @@ awk -v s="$START_MARK" -v e="$END_MARK" '
 #   HARNESS_SSH=1             forward your SSH agent (0 to disable)
 #   HARNESS_GIT_TOKENS=1      pass GH_TOKEN, GITHUB_TOKEN, GITLAB_TOKEN, GITLAB_HOST
 #   HARNESS_ENV               extra variable names to pass through, space-separated
-#   HARNESS_MEMORY            memory limit (e.g. 8g; 0 or none = no limit)
-#   HARNESS_CPUS              CPU limit (e.g. 4; none = no limit)
+#   HARNESS_MEMORY            memory limit with unit (e.g. 8g, 4096m; min 64m; 0 or none = no limit)
+#   HARNESS_CPUS              max CPU cores (1 = 1 core, 0.5 = half a core, 4 = 4 cores; 0 or none = no limit)
 #   HARNESS_PIDS              process limit (default 4096; 0 or none = no limit)
 #   HARNESS_MASK              secret file/dir patterns to hide ("none" hides nothing)
 #   HARNESS_MASK_EXTRA        extra patterns to hide on top of HARNESS_MASK
@@ -554,6 +716,146 @@ _harness_resolve_image() {
   else
     printf '%s' "docker.io/cyspiegel/harness-container:latest"
   fi
+}
+
+_harness_normalize_memory() {
+  [ -n "${ZSH_VERSION:-}" ] && emulate -L ksh
+  local raw="$1" res status=0
+  res="$(LC_ALL=C _H_VAL="$raw" awk '
+    BEGIN {
+      raw = ENVIRON["_H_VAL"]
+      s = tolower(raw)
+      gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+      if (s == "" || s == "0" || s == "none" || s == "unlimited" || s == "off") { exit 0 }
+      if (s == "default") { print "8g"; exit 0 }
+      if (s ~ /^([0-9]+(\.[0-9]+)?|\.[0-9]+)$/) {
+        val = s + 0
+        if (val == 0) { exit 0 }
+        print "ERR:bare"
+        exit 1
+      }
+      if (s !~ /^([0-9]+(\.[0-9]+)?|\.[0-9]+)[ \t]*[a-z]+$/) {
+        print "ERR:format"
+        exit 1
+      }
+      num_str = s
+      sub(/[ \t]*[a-z]+$/, "", num_str)
+      unit = s
+      sub(/^([0-9]+(\.[0-9]+)?|\.[0-9]+)[ \t]*/, "", unit)
+      if (unit == "b" || unit == "byte" || unit == "bytes") mult = 1
+      else if (unit == "k" || unit == "kb" || unit == "ki" || unit == "kib") mult = 1024
+      else if (unit == "m" || unit == "mb" || unit == "mi" || unit == "mib") mult = 1048576
+      else if (unit == "g" || unit == "gb" || unit == "gi" || unit == "gib") mult = 1073741824
+      else if (unit == "t" || unit == "tb" || unit == "ti" || unit == "tib") mult = 1099511627776
+      else { print "ERR:format"; exit 1 }
+      val = num_str + 0
+      if (val == 0) { exit 0 }
+      bytes = val * mult
+      if (bytes < 67108864) { print "ERR:low"; exit 1 }
+      is_int = (num_str ~ /^[0-9]+$/)
+      if (is_int && (unit == "g" || unit == "gb" || unit == "gi" || unit == "gib")) {
+        printf "%.0fg\n", val; exit 0
+      }
+      if (is_int && (unit == "m" || unit == "mb" || unit == "mi" || unit == "mib")) {
+        printf "%.0fm\n", val; exit 0
+      }
+      if (is_int && (unit == "t" || unit == "tb" || unit == "ti" || unit == "tib")) {
+        printf "%.0fg\n", val * 1024; exit 0
+      }
+      mib = int(bytes / 1048576 + 0.5)
+      if (mib % 1024 == 0) printf "%.0fg\n", mib / 1024
+      else printf "%.0fm\n", mib
+      exit 0
+    }
+  ')" || status=$?
+  if [ "$status" -ne 0 ]; then
+    case "$res" in
+      ERR:bare)
+        echo "harness: invalid memory limit '$raw': include a unit (e.g. 8g, 16g, or 4096m — bare numbers are treated as bytes by Podman/Docker), or 0/none for unlimited." >&2
+        ;;
+      ERR:low)
+        echo "harness: memory limit '$raw' is too low (minimum is 64m; 4g-8g is recommended, or 0/none for unlimited)." >&2
+        ;;
+      *)
+        echo "harness: invalid memory limit '$raw' (use e.g. 8g, 16g, 4096m, 1.5g, or 0/none for unlimited)." >&2
+        ;;
+    esac
+    return 1
+  fi
+  printf '%s' "$res"
+}
+
+_harness_normalize_cpus() {
+  [ -n "${ZSH_VERSION:-}" ] && emulate -L ksh
+  local raw="$1" res status=0
+  res="$(LC_ALL=C _H_VAL="$raw" awk '
+    BEGIN {
+      raw = ENVIRON["_H_VAL"]
+      s = tolower(raw)
+      gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+      if (s == "" || s == "0" || s == "none" || s == "unlimited" || s == "off" || s == "default") {
+        exit 0
+      }
+      if (s !~ /^([0-9]+(\.[0-9]+)?|\.[0-9]+)$/) {
+        print "ERR:format"
+        exit 1
+      }
+      val = s + 0
+      if (val == 0) { exit 0 }
+      if (val < 0.01) { print "ERR:low"; exit 1 }
+      out = sprintf("%.4f", val)
+      sub(/0+$/, "", out)
+      sub(/\.$/, "", out)
+      print out
+      exit 0
+    }
+  ')" || status=$?
+  if [ "$status" -ne 0 ]; then
+    case "$res" in
+      ERR:low)
+        echo "harness: CPU limit '$raw' is too low (minimum is 0.01; enter e.g. 4 or 1.5, or 0/none for unlimited)." >&2
+        ;;
+      *)
+        echo "harness: invalid CPU limit '$raw' (enter a positive number like 4 or 1.5, or 0/none for unlimited)." >&2
+        ;;
+    esac
+    return 1
+  fi
+  printf '%s' "$res"
+}
+
+_harness_podman_has_cgroup_controller() {
+  [ -n "${ZSH_VERSION:-}" ] && emulate -L ksh
+  local ctrl="$1"
+  [ "$_HARNESS_RUNTIME" = "podman" ] || return 0
+  [ "$(uname -s)" = "Linux" ] || return 0
+  [ "$(id -u)" -ne 0 ] || return 0
+  [ -z "${CONTAINER_HOST:-}" ] || return 0
+  [ -f /sys/fs/cgroup/cgroup.controllers ] || return 0
+
+  local uid ctrl_file=""
+  uid="$(id -u)"
+  if [ -S "/run/user/${uid}/bus" ] && [ -r "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.controllers" ]; then
+    ctrl_file="/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.controllers"
+  elif [ -r /proc/self/cgroup ]; then
+    local rel
+    rel="$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)"
+    if [ -n "$rel" ] && [ -r "/sys/fs/cgroup${rel}/cgroup.controllers" ]; then
+      ctrl_file="/sys/fs/cgroup${rel}/cgroup.controllers"
+    fi
+  fi
+  [ -n "$ctrl_file" ] || return 0
+  case " $(cat "$ctrl_file" 2>/dev/null) " in
+    *" $ctrl "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_harness_cgroup_delegate_hint() {
+  printf '%s\n' "harness: To enable rootless Podman resource limits on systemd cgroup v2:" >&2
+  printf '%s\n' "harness:   sudo mkdir -p /etc/systemd/system/user@.service.d" >&2
+  printf '%s\n' "harness:   printf '[Service]\\nDelegate=cpu cpuset io memory pids\\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf" >&2
+  printf '%s\n' "harness:   sudo systemctl daemon-reload   # then log out and back in" >&2
 }
 
 _run_ai_agent() {
@@ -723,10 +1025,37 @@ _run_ai_agent() {
   fi
 
   # Resource limits
-  case "$mem" in ""|0|none|None|NONE|unlimited|off) ;; *) args+=(--memory "$mem") ;; esac
-  case "$cpus" in ""|0|none|None|NONE|unlimited|off) ;; *) args+=(--cpus "$cpus") ;; esac
+  mem="$(_harness_normalize_memory "$mem")" || return 1
+  cpus="$(_harness_normalize_cpus "$cpus")" || return 1
+  local showed_cgroup_hint=0
+  if [ -n "$mem" ]; then
+    if _harness_podman_has_cgroup_controller memory; then
+      args+=(--memory "$mem")
+    else
+      echo "harness: WARNING: skipping --memory $mem (rootless Podman cgroup v2 'memory' controller is not delegated to this user)." >&2
+      if [ "$showed_cgroup_hint" -eq 0 ]; then _harness_cgroup_delegate_hint; showed_cgroup_hint=1; fi
+    fi
+  fi
+  if [ -n "$cpus" ]; then
+    if _harness_podman_has_cgroup_controller cpu; then
+      args+=(--cpus "$cpus")
+    else
+      echo "harness: WARNING: skipping --cpus $cpus (rootless Podman cgroup v2 'cpu' controller is not delegated to this user)." >&2
+      if [ "$showed_cgroup_hint" -eq 0 ]; then _harness_cgroup_delegate_hint; showed_cgroup_hint=1; fi
+    fi
+  fi
   local pids="${HARNESS_PIDS:-4096}"
-  case "$pids" in ""|0|none|None|NONE|unlimited|off) ;; *) args+=(--pids-limit "$pids") ;; esac
+  case "$pids" in
+    ""|0|none|None|NONE|unlimited|off) ;;
+    *)
+      if _harness_podman_has_cgroup_controller pids; then
+        args+=(--pids-limit "$pids")
+      else
+        echo "harness: WARNING: skipping --pids-limit $pids (rootless Podman cgroup v2 'pids' controller is not delegated to this user)." >&2
+        if [ "$showed_cgroup_hint" -eq 0 ]; then _harness_cgroup_delegate_hint; showed_cgroup_hint=1; fi
+      fi
+      ;;
+  esac
 
   # Snapshot host-execution files so newly created ones (or edits when unlocked) are flagged
   local exec_before
