@@ -53,7 +53,7 @@ RUN set -eu; \
       *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
     esac; \
     tarball="node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
-    curl -fsSL -o "/tmp/$tarball" "https://nodejs.org/dist/v${NODE_VERSION}/$tarball"; \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "/tmp/$tarball" "https://nodejs.org/dist/v${NODE_VERSION}/$tarball"; \
     echo "$sum  /tmp/$tarball" | sha256sum -c -; \
     mkdir -p /opt/node; \
     tar -xJf "/tmp/$tarball" -C /opt/node --strip-components=1 --no-same-owner; \
@@ -143,7 +143,7 @@ RUN set -eu; \
       *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
     esac; \
     deb="gh_${GH_VERSION}_linux_${arch}.deb"; \
-    curl -fsSL -o "/tmp/$deb" "https://github.com/cli/cli/releases/download/v${GH_VERSION}/$deb"; \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "/tmp/$deb" "https://github.com/cli/cli/releases/download/v${GH_VERSION}/$deb"; \
     echo "$sum  /tmp/$deb" | sha256sum -c -; \
     dpkg -i "/tmp/$deb"; \
     rm -f "/tmp/$deb"
@@ -157,7 +157,7 @@ RUN set -eu; \
       *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
     esac; \
     deb="glab_${GLAB_VERSION}_linux_${arch}.deb"; \
-    curl -fsSL -o "/tmp/$deb" "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/$deb"; \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "/tmp/$deb" "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/$deb"; \
     echo "$sum  /tmp/$deb" | sha256sum -c -; \
     apt-get update && apt-get install -y --no-install-recommends "/tmp/$deb"; \
     rm -rf "/tmp/$deb" /var/lib/apt/lists/*
@@ -231,7 +231,7 @@ open("/tmp/gk_name", "w").write(gk_url.rsplit("/", 1)[-1])' "$SKILL_SCANNER_VERS
       arm64) py_arch="aarch64"; py_sum="$PYTHON314_SHA256_ARM64" ;; \
     esac; \
     py_tar="cpython-${PYTHON314_VERSION}+${PYTHON314_TAG}-${py_arch}-unknown-linux-gnu-install_only_stripped.tar.gz"; \
-    curl -fsSL -o "/tmp/$py_tar" \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "/tmp/$py_tar" \
       "https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON314_TAG}/cpython-${PYTHON314_VERSION}%2B${PYTHON314_TAG}-${py_arch}-unknown-linux-gnu-install_only_stripped.tar.gz"; \
     echo "$py_sum  /tmp/$py_tar" | sha256sum -c -; \
     mkdir -p /opt/python314; \
@@ -240,10 +240,11 @@ open("/tmp/gk_name", "w").write(gk_url.rsplit("/", 1)[-1])' "$SKILL_SCANNER_VERS
            /opt/python314/lib/python3.14/site-packages/pip* \
            /opt/python314/share/terminfo \
            /opt/python314/share/man; \
-    mkdir -p /opt/hermes; \
-    curl -fsSL "https://github.com/NousResearch/hermes-agent/archive/${HERMES_COMMIT}.tar.gz" \
-      | tar -xz -C /opt/hermes --strip-components=1; \
-    rm -rf /opt/hermes/tests /opt/hermes/apps /opt/hermes/web /opt/hermes/website /opt/hermes/docs \
+    git init -q /opt/hermes; \
+    git -C /opt/hermes fetch -q --depth 1 https://github.com/NousResearch/hermes-agent.git "${HERMES_COMMIT}"; \
+    git -C /opt/hermes checkout -q FETCH_HEAD; \
+    rm -rf /opt/hermes/.git \
+           /opt/hermes/tests /opt/hermes/apps /opt/hermes/web /opt/hermes/website /opt/hermes/docs \
            /opt/hermes/contributors /opt/hermes/.github /opt/hermes/tests-js /opt/hermes/docker /opt/hermes/nix; \
     sed -i "s/^version = \"0\\.0\\.0\"$/version = \"${HERMES_VERSION}\"/" /opt/hermes/pyproject.toml; \
     sed -i '/service-account JSON/d' /opt/hermes/agent/redact_secret_sources.py; \
@@ -269,7 +270,7 @@ RUN set -eu; \
       arm64) path="linux-arm/cli_linux_arm64.tar.gz"; sum="$AGY_SHA512_ARM64" ;; \
       *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL -o /tmp/agy.tar.gz "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_RELEASE}/${path}"; \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/agy.tar.gz "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_RELEASE}/${path}"; \
     echo "$sum  /tmp/agy.tar.gz" | sha512sum -c -; \
     tar -xzf /tmp/agy.tar.gz -C /tmp antigravity; \
     install -m 755 /tmp/antigravity /usr/local/bin/agy; \
