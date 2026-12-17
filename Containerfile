@@ -63,11 +63,18 @@ COPY agents/package.json agents/package-lock.json /opt/agents/
 RUN export PATH="/opt/node/bin:$PATH"; \
     cd /opt/agents && \
     npm ci --omit=dev --no-audit --no-fund && \
+    test -x /opt/agents/node_modules/@opencode/cli/bin/opencode.exe && \
+    rm -rf /opt/agents/node_modules/@opencode/cli-linux-* && \
+    find /opt/agents/node_modules -type f \( \
+      -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' \
+    \) -delete && \
     rm -rf /opt/node/lib/node_modules/npm \
            /opt/node/lib/node_modules/corepack \
            /opt/node/bin/npm \
            /opt/node/bin/npx \
            /opt/node/bin/corepack \
+           /opt/node/include \
+           /opt/node/share \
            /opt/node/CHANGELOG.md \
            /opt/node/README.md \
            /opt/node/LICENSE
@@ -75,9 +82,9 @@ RUN export PATH="/opt/node/bin:$PATH"; \
 # Stage 2: runtime image built directly on Debian slim
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
-ARG GH_VERSION=2.107.0
-ARG GH_SHA256_AMD64=eef63efde703127117947baa68b4b21d29b3959a839a5ff131bcbad5e1967ba2
-ARG GH_SHA256_ARM64=5bfb8243c06d2ae01f7370ebe8d04cac4ff76c46e9b0348e57489eb4415151c5
+ARG GH_VERSION=2.108.0
+ARG GH_SHA256_AMD64=76a64c047e63e296c7dc193ec56918dd852b6da8f1dbeeab5e60eb1faed01b7f
+ARG GH_SHA256_ARM64=dc79baf37de1cd59e48ea51176ab2e2f86822da14fc1f7aec7a9c5f6792843ac
 ARG GLAB_VERSION=1.139.0
 ARG GLAB_SHA256_AMD64=3d0723fc46713ffb3c51394ad74cac00e9393ede5fa279997e4a373b5a8ffa49
 ARG GLAB_SHA256_ARM64=c9faf46bc7d3bf5cd44f31184d3432fe720c6cffda3c83af7142ab66cfdad4aa
@@ -211,6 +218,14 @@ open("/tmp/gk_name", "w").write(gk_url.rsplit("/", 1)[-1])' "$SKILL_SCANNER_VERS
       --with "pyasn1>=0.6.5" \
       "$gk_file"; \
     uv pip uninstall --python /opt/uv-tools/garak/bin/python pip; \
+    rm -rf /opt/uv-tools/garak/lib/python*/site-packages/torch/include \
+           /opt/uv-tools/garak/lib/python*/site-packages/torch/test \
+           /opt/uv-tools/garak/lib/python*/site-packages/torch/share \
+           /opt/uv-tools/garak/lib/python*/site-packages/torch/bin/test_* \
+           /opt/uv-tools/garak/lib/python*/site-packages/torch/bin/*Test \
+           /opt/uv-tools/garak/lib/python*/site-packages/torch/bin/protoc* \
+           /opt/uv-tools/garak/lib/python*/site-packages/pandas/tests \
+           /opt/uv-tools/garak/lib/python*/site-packages/pyarrow/include; \
     case "$arch" in \
       amd64) py_arch="x86_64";  py_sum="$PYTHON314_SHA256_AMD64" ;; \
       arm64) py_arch="aarch64"; py_sum="$PYTHON314_SHA256_ARM64" ;; \
@@ -221,11 +236,15 @@ open("/tmp/gk_name", "w").write(gk_url.rsplit("/", 1)[-1])' "$SKILL_SCANNER_VERS
     echo "$py_sum  /tmp/$py_tar" | sha256sum -c -; \
     mkdir -p /opt/python314; \
     tar -xzf "/tmp/$py_tar" -C /opt/python314 --strip-components=1 --no-same-owner; \
-    rm -rf "/tmp/$py_tar" /opt/python314/lib/python3.14/site-packages/pip*; \
+    rm -rf "/tmp/$py_tar" \
+           /opt/python314/lib/python3.14/site-packages/pip* \
+           /opt/python314/share/terminfo \
+           /opt/python314/share/man; \
     mkdir -p /opt/hermes; \
     curl -fsSL "https://github.com/NousResearch/hermes-agent/archive/${HERMES_COMMIT}.tar.gz" \
       | tar -xz -C /opt/hermes --strip-components=1; \
-    rm -rf /opt/hermes/tests /opt/hermes/apps /opt/hermes/web /opt/hermes/website /opt/hermes/docs; \
+    rm -rf /opt/hermes/tests /opt/hermes/apps /opt/hermes/web /opt/hermes/website /opt/hermes/docs \
+           /opt/hermes/contributors /opt/hermes/.github /opt/hermes/tests-js /opt/hermes/docker /opt/hermes/nix; \
     sed -i "s/^version = \"0\\.0\\.0\"$/version = \"${HERMES_VERSION}\"/" /opt/hermes/pyproject.toml; \
     sed -i '/service-account JSON/d' /opt/hermes/agent/redact_secret_sources.py; \
     cd /opt/hermes; \
@@ -235,6 +254,8 @@ open("/tmp/gk_name", "w").write(gk_url.rsplit("/", 1)[-1])' "$SKILL_SCANNER_VERS
       "$HERMES_COMMIT" > /opt/hermes/install-stamp.json; \
     printf 'docker\n' > /opt/hermes/.install_method; \
     rm -f /opt/hermes/.venv/.lock; \
+    find /opt/uv-tools /opt/hermes /opt/python314 -type d -name '__pycache__' -prune -exec rm -rf {} +; \
+    find /opt/uv-tools /opt/hermes /opt/python314 -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete; \
     chmod -R a+rX,go-w /opt/hermes /opt/python314; \
     ln -sf /opt/hermes/.venv/bin/hermes /usr/local/bin/hermes; \
     ln -sf /opt/hermes/.venv/bin/hermes-acp /usr/local/bin/hermes-acp; \

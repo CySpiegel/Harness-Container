@@ -71,7 +71,7 @@ Any further arguments go to the agent, for example `claude --version`.
 
 Nothing else from your home directory is visible. Each agent gets its own home under `~/.harness/`, separate from the `~/.claude`, `~/.codex`, etc. used by agents you run directly on the host, so the agents can't change each other's settings or yours. Logins persist between runs.
 
-Files the agent creates are owned by your user on the host (`--userns=keep-id` on Podman, `--user $(id -u):$(id -g)` on Docker).
+Files the agent creates are owned by your user on the host (`--userns=keep-id` on Podman, `--user $(id -u):$(id -g)` on Docker). On rootless Linux Podman without kernel idmapped overlay mounts, Podman builds a one-time cached user-namespace copy of each newly pulled or locally built image; `./build.sh`, `./install-container-aliases.sh --pull`/`--build`, `harness-update`, and first launch pre-warm this cache automatically with a status message so subsequent runs start immediately.
 
 The aliases refuse to run with your home directory or `/` as the workspace.
 
@@ -126,6 +126,7 @@ Limits: secrets committed to git history are still readable through `.git`, and 
 ```bash
 mkdir -p ~/.harness/claude/home && cp -a ~/.claude ~/.claude.json ~/.harness/claude/home/
 mkdir -p ~/.harness/codex/home  && cp -a ~/.codex ~/.harness/codex/home/
+mkdir -p ~/.harness/hermes/home/.hermes && cp -a ~/.hermes/config.yaml ~/.hermes/auth.json ~/.harness/hermes/home/.hermes/
 mkdir -p ~/.harness/pi/home     && cp -a ~/.pi ~/.harness/pi/home/
 mkdir -p ~/.harness/agy/home    && cp -a ~/.gemini ~/.harness/agy/home/   # then: agy plugin import gemini
 ```
@@ -177,7 +178,7 @@ Two open-source security tools run locally inside the container — no data is s
 ```bash
 harness-scan claude                         # scan skills/commands/MCP installed in Claude Code
 harness-scan codex ~/projects/my-app        # scan Codex skills + project-level skills in my-app
-harness-scan all                            # scan every harness (claude, codex, opencode, pi, harness2, agy)
+harness-scan all                            # scan every harness (claude, codex, opencode, pi, harness2, agy, hermes)
 harness-scan claude --format markdown --detailed
 harness-scan claude --fail-on-severity high # exit non-zero on high/critical findings
 harness-scan claude --use-llm               # optional semantic pass via your LiteLLM gateway or API key
@@ -218,7 +219,7 @@ The container is meant to let agents work on a project without access to the res
 
 ## Updating
 
-Every push to `main` and every Monday scheduled rebuild automatically cuts a new date-based GitHub Release (`vYYYY.MM.DD`) and publishes matching `YYYY.MM.DD` and `latest` tags to Docker Hub after passing both vulnerability scanners. To pull the newest published image:
+Every push to `main` and every Monday scheduled rebuild automatically cuts a new date-based GitHub Release (`vYYYY.MM.DD`) and publishes matching `YYYY.MM.DD` and `latest` tags to Docker Hub after passing both vulnerability scanners. To pull the newest published image (and pre-warm the rootless Podman user-namespace cache automatically on Linux):
 
 ```bash
 harness-update

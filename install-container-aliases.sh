@@ -276,6 +276,49 @@ podman_has_cgroup_controller() {
   esac
 }
 
+warm_podman_keepid() {
+  local image="$1"
+  local prev_id="${2:-__NONE__}"
+  [ "$RUNTIME" = "podman" ] || return 0
+
+  local img_id=""
+  img_id="$("$RUNTIME" image inspect --format '{{.Id}}' "$image" 2>/dev/null || true)"
+  [ -n "$img_id" ] || return 0
+
+  local stamp="$HOME/.harness/.podman-keepid-warmed"
+  if [ "$img_id" = "$prev_id" ] && [ -f "$stamp" ] && grep -Fxq "$img_id" "$stamp" 2>/dev/null; then
+    return 0
+  fi
+
+  local rt_info=""
+  rt_info="$("$RUNTIME" info --format '{{.Host.Security.Rootless}}|{{if .Store.GraphStatus}}{{index .Store.GraphStatus "Supports shifting"}}{{end}}' 2>/dev/null || true)"
+  case "$rt_info" in
+    true\|true)
+      mkdir -p "$HOME/.harness" && chmod 700 "$HOME/.harness"
+      if ! grep -Fxq "$img_id" "$stamp" 2>/dev/null; then
+        printf '%s\n' "$img_id" >> "$stamp"
+      fi
+      return 0
+      ;;
+    true\|*) ;;
+    *) return 0 ;;
+  esac
+
+  echo "Preparing rootless Podman user-namespace cache for $image (one-time per image update, ~20-60s — please wait)..."
+  local cid=""
+  cid="$("$RUNTIME" create --network=none --userns=keep-id:uid=1000,gid=1000 "$image" true)" || return $?
+  "$RUNTIME" rm "$cid" >/dev/null 2>&1 || true
+
+  mkdir -p "$HOME/.harness" && chmod 700 "$HOME/.harness"
+  if [ -f "$stamp" ] && [ "$(wc -l < "$stamp" 2>/dev/null | tr -d ' ')" -ge 32 ]; then
+    tail -n 15 "$stamp" > "${stamp}.tmp" && mv "${stamp}.tmp" "$stamp"
+  fi
+  if ! grep -Fxq "$img_id" "$stamp" 2>/dev/null; then
+    printf '%s\n' "$img_id" >> "$stamp"
+  fi
+  echo "Rootless Podman cache ready."
+}
+
 normalize_network() {
   case "$1" in
     ""|default|Default|DEFAULT) printf '%s' ""; return 0 ;;
@@ -367,8 +410,13 @@ fi
 
 case "$IMAGE_ACTION" in
   pull)
+    _pull_before_id=""
+    if [ "$RUNTIME" = "podman" ]; then
+      _pull_before_id="$("$RUNTIME" image inspect --format '{{.Id}}' docker.io/cyspiegel/harness-container:latest 2>/dev/null || printf '__NONE__')"
+    fi
     echo "Pulling docker.io/cyspiegel/harness-container:latest with $RUNTIME..."
     "$RUNTIME" pull docker.io/cyspiegel/harness-container:latest
+    warm_podman_keepid "docker.io/cyspiegel/harness-container:latest" "$_pull_before_id"
     ;;
   build)
     "$SCRIPT_DIR/build.sh" "--$RUNTIME"
@@ -858,6 +906,62 @@ _harness_cgroup_delegate_hint() {
   printf '%s\n' "harness:   sudo systemctl daemon-reload   # then log out and back in" >&2
 }
 
+# On rootless Podman without kernel idmapped overlay shifting, the first run of
+# each newly pulled or built image with --userns=keep-id copies and chowns image
+# layers silently for ~20-60s before caching them. Warm it explicitly once per
+# image ID with a clear progress message so first launch never looks hung.
+_harness_ensure_podman_keepid() {
+  [ -n "${ZSH_VERSION:-}" ] && emulate -L ksh
+  local image="$1"
+  local prev_id="${2:-}"
+  [ "$_HARNESS_RUNTIME" = "podman" ] || return 0
+  if [ "$(id -u)" -eq 0 ] && [ "$(uname -s)" = "Linux" ] && [ -z "${CONTAINER_HOST:-}" ]; then
+    return 0
+  fi
+
+  local img_id=""
+  img_id="$("$_HARNESS_RUNTIME" image inspect --format '{{.Id}}' "$image" 2>/dev/null || true)"
+  if [ -z "$img_id" ]; then
+    "$_HARNESS_RUNTIME" pull "$image" || return $?
+    img_id="$("$_HARNESS_RUNTIME" image inspect --format '{{.Id}}' "$image" 2>/dev/null || true)"
+    [ -n "$img_id" ] || return 0
+  fi
+
+  local stamp="$HOME/.harness/.podman-keepid-warmed"
+  if { [ -z "$prev_id" ] || [ "$img_id" = "$prev_id" ]; } && \
+     [ -f "$stamp" ] && grep -Fxq "$img_id" "$stamp" 2>/dev/null; then
+    return 0
+  fi
+
+  local rt_info=""
+  rt_info="$("$_HARNESS_RUNTIME" info --format '{{.Host.Security.Rootless}}|{{if .Store.GraphStatus}}{{index .Store.GraphStatus "Supports shifting"}}{{end}}' 2>/dev/null || true)"
+  case "$rt_info" in
+    true\|true)
+      mkdir -p "$HOME/.harness" && chmod 700 "$HOME/.harness"
+      if ! grep -Fxq "$img_id" "$stamp" 2>/dev/null; then
+        printf '%s\n' "$img_id" >> "$stamp"
+      fi
+      return 0
+      ;;
+    true\|*) ;;
+    *) return 0 ;;
+  esac
+
+  echo "harness: preparing rootless Podman user-namespace cache for this image (one-time per image update, ~20-60s — please wait)..." >&2
+  local cid=""
+  cid="$("$_HARNESS_RUNTIME" create --network=none --userns=keep-id:uid=1000,gid=1000 "$image" true)" || return $?
+  "$_HARNESS_RUNTIME" rm "$cid" >/dev/null 2>&1 || true
+
+  mkdir -p "$HOME/.harness" && chmod 700 "$HOME/.harness"
+  if [ -f "$stamp" ] && [ "$(wc -l < "$stamp" 2>/dev/null | tr -d ' ')" -ge 32 ]; then
+    tail -n 15 "$stamp" > "${stamp}.tmp" && mv "${stamp}.tmp" "$stamp"
+  fi
+  if ! grep -Fxq "$img_id" "$stamp" 2>/dev/null; then
+    printf '%s\n' "$img_id" >> "$stamp"
+  fi
+  echo "harness: cache ready." >&2
+}
+
 _run_ai_agent() {
   [ -n "${ZSH_VERSION:-}" ] && emulate -L ksh
   local cmd="$1"
@@ -1057,6 +1161,8 @@ _run_ai_agent() {
       ;;
   esac
 
+  _harness_ensure_podman_keepid "$image" || return $?
+
   # Snapshot host-execution files so newly created ones (or edits when unlocked) are flagged
   local exec_before
   exec_before="$(_harness_exec_snapshot "$target_dir")"
@@ -1148,8 +1254,13 @@ _harness_exec_snapshot() {
 
 # Pull the newest published image from Docker Hub (and verify Cosign signature if cosign is installed)
 harness-update() {
+  [ -n "${ZSH_VERSION:-}" ] && emulate -L ksh
   local pull_img="${HARNESS_IMAGE:-docker.io/cyspiegel/harness-container:latest}"
-  "$_HARNESS_RUNTIME" pull "$pull_img"
+  local before_id=""
+  if [ "$_HARNESS_RUNTIME" = "podman" ]; then
+    before_id="$("$_HARNESS_RUNTIME" image inspect --format '{{.Id}}' "$pull_img" 2>/dev/null || printf '__NONE__')"
+  fi
+  "$_HARNESS_RUNTIME" pull "$pull_img" || return $?
   case "$pull_img" in
     docker.io/cyspiegel/harness-container*|cyspiegel/harness-container*)
       if command -v cosign >/dev/null 2>&1; then
@@ -1161,6 +1272,7 @@ harness-update() {
       fi
       ;;
   esac
+  _harness_ensure_podman_keepid "$pull_img" "$before_id"
   if [ -z "${HARNESS_IMAGE:-}" ] && "$_HARNESS_RUNTIME" image inspect harness-container:local >/dev/null 2>&1; then
     echo "harness: note: local build 'harness-container:local' is present and takes precedence until removed ('$_HARNESS_RUNTIME rmi harness-container:local')." >&2
   fi
@@ -1226,6 +1338,7 @@ SCANHELP
 
   local image
   image="$(_harness_resolve_image)"
+  _harness_ensure_podman_keepid "$image" || return $?
 
   local host_os
   host_os="$(uname -s)"
