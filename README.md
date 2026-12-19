@@ -126,7 +126,7 @@ Limits: secrets committed to git history are still readable through `.git`, and 
 ```bash
 mkdir -p ~/.harness/claude/home && cp -a ~/.claude ~/.claude.json ~/.harness/claude/home/
 mkdir -p ~/.harness/codex/home  && cp -a ~/.codex ~/.harness/codex/home/
-mkdir -p ~/.harness/hermes/home/.hermes && cp -a ~/.hermes/config.yaml ~/.hermes/auth.json ~/.harness/hermes/home/.hermes/
+mkdir -p ~/.harness/hermes/home/.hermes && cp -a ~/.hermes/config.yaml ~/.hermes/auth.json ~/.hermes/.env ~/.harness/hermes/home/.hermes/
 mkdir -p ~/.harness/pi/home     && cp -a ~/.pi ~/.harness/pi/home/
 mkdir -p ~/.harness/agy/home    && cp -a ~/.gemini ~/.harness/agy/home/   # then: agy plugin import gemini
 ```
