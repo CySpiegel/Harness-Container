@@ -498,9 +498,9 @@ fi
 if agent_selected agy && [ -d "$HOME/.gemini" ] && [ ! -d "$HOME/.harness/agy/home/.gemini" ]; then
   MIGRATABLE+=("agy (~/.gemini)")
 fi
-if agent_selected hermes && { [ -f "$HOME/.hermes/config.yaml" ] || [ -f "$HOME/.hermes/auth.json" ]; } && \
+if agent_selected hermes && { [ -f "$HOME/.hermes/config.yaml" ] || [ -f "$HOME/.hermes/auth.json" ] || [ -f "$HOME/.hermes/.env" ]; } && \
    [ ! -d "$HOME/.harness/hermes/home/.hermes" ]; then
-  MIGRATABLE+=("hermes (~/.hermes/config.yaml, auth.json, skins)")
+  MIGRATABLE+=("hermes (~/.hermes/config.yaml, auth.json, .env, skins)")
 fi
 
 if [ "${#MIGRATABLE[@]}" -gt 0 ] && [ "$INTERACTIVE" -eq 1 ]; then
@@ -539,8 +539,12 @@ if [ "${#MIGRATABLE[@]}" -gt 0 ] && [ "$INTERACTIVE" -eq 1 ]; then
         chmod 700 "$HOME/.harness/hermes/home/.hermes"
         [ -f "$HOME/.hermes/config.yaml" ] && cp -a "$HOME/.hermes/config.yaml" "$HOME/.harness/hermes/home/.hermes/"
         [ -f "$HOME/.hermes/auth.json" ] && cp -a "$HOME/.hermes/auth.json" "$HOME/.harness/hermes/home/.hermes/"
+        # .env holds the secret values that config.yaml/auth.json reference via
+        # ${VAR} (e.g. custom-provider API keys), so Hermes can authenticate in
+        # the isolated home the same way it does on the host.
+        [ -f "$HOME/.hermes/.env" ] && cp -a "$HOME/.hermes/.env" "$HOME/.harness/hermes/home/.hermes/"
         [ -d "$HOME/.hermes/skins" ] && cp -a "$HOME/.hermes/skins" "$HOME/.harness/hermes/home/.hermes/"
-        echo "  Copied Hermes config/auth -> ~/.harness/hermes/home/.hermes/"
+        echo "  Copied Hermes config/auth/.env -> ~/.harness/hermes/home/.hermes/"
       fi
       chmod 700 "$HOME/.harness"
       ;;
